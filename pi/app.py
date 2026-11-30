@@ -37,6 +37,7 @@ camera = Camera(mock=CFG["camera"]["mock"])
 classifier = LocalClassifier()
 printer = LabelPrinter(CFG["printer"]["name"], label_mm=CFG["printer"].get("label_mm", [40, 30]))
 button = None
+last_button_press: dict = {"at": 0.0}   # 物理按键冷却，防抖动重复触发
 last_unlock: dict = {"code": "", "at": 0.0}   # 供触控屏取出页确认开锁已执行
 door_watch: dict = {"unlocked_at": 0.0, "cycle_done": False,
                     "saw_open": False}   # 反馈线监控：一次真实开合门
@@ -319,9 +320,13 @@ def setup_button():
         loop = asyncio.get_running_loop()
 
         def _pressed():
+            now = time.time()
+            if now - last_button_press["at"] < 3.0:
+                return
+            last_button_press["at"] = now
             asyncio.run_coroutine_threadsafe(button_press(), loop)
 
-        button = Button(pin, pull_up=True, bounce_time=0.05)
+        button = Button(pin, pull_up=True, bounce_time=0.2)
         button.when_pressed = _pressed
         print(f"[button] 实体按键已监听 GPIO{pin}（按下=开锁）")
     except Exception as e:
@@ -374,6 +379,22 @@ def healthz():
 @app.get("/api/status")
 def status():
     return {"is_locked": lock.is_locked, "mock": lock.mock, "button": button is not None}
+
+
+@app.get("/api/manager_qr.png")
+def manager_qr():
+    """宿管入口二维码：手机扫码直达网站管理页面。"""
+    url = (CFG.get("web") or {}).get("site_url") or ""
+    if not url:
+        raise HTTPException(503, "未配置管理页面地址")
+    import io
+    from fastapi.responses import Response
+    from qrcode import QRCode
+    q = QRCode(box_size=8, border=2)
+    q.add_data(url)
+    buf = io.BytesIO()
+    q.make_image(fill_color="#101820", back_color="white").save(buf, "PNG")
+    return Response(buf.getvalue(), media_type="image/png")
 
 
 @app.post("/api/unlock")

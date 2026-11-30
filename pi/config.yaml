@@ -25,3 +25,6 @@ backend:
 server:
   host: "0.0.0.0"
   port: 8000
+
+web:
+  site_url: ""            # 宿管入口二维码打开的网站地址，如 https://game.95270507.xyz:16666

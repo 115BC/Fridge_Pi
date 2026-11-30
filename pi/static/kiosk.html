@@ -60,6 +60,12 @@
   #netBadge { display: none; border-radius: 10px; padding: 12px 14px; font-size: 16px;
               margin-bottom: 12px; text-align: center; }
 
+  /* 管理入口二维码（首页与取出页底部共用） */
+  .qrbottom { display: flex; flex-direction: column; align-items: center;
+              gap: 10px; padding: 14px; }
+  .qrbottom .qr { width: 150px; height: 150px; display: block; background: #fff; }
+  .qrbottom .qrtext { font-size: 15px; color: #555; text-align: center; }
+
   /* 8 位编码大字展示（仅展示，识别全靠摄像头） */
   .codedisplay { font-family: "Consolas", monospace; font-size: 38px; font-weight: 700;
                  letter-spacing: 8px; text-align: center; margin: 10px 0; color: #101820; }
@@ -89,6 +95,10 @@
   <button class="callbtn" onclick="enterCall()">呼叫宿管</button>
   <div class="sub">存入：扫码登录 → 登记 → 打印标签 → 扫标签二维码自动入库；取出：标签对准摄像头自动开锁 / 登录后点我的物品</div>
   <div id="dayline"></div>
+  <div class="card qrbottom">
+    <img class="qr managerQr" src="/api/manager_qr.png" alt="管理入口二维码">
+    <div class="qrtext">扫码进入管理页面</div>
+  </div>
 </div>
 
 <!-- 扫码登录屏（存入 / 排队前） -->
@@ -152,7 +162,7 @@
   </div>
   <div class="muted" id="queueUser" style="text-align:right;margin-bottom:8px"></div>
   <div class="card">
-    <div class="guess" style="margin-top:0">冰箱已满，暂停存入。排队登记后不打印标签；宿管清出空间后会微信提醒你回来存入。</div>
+    <div class="guess" style="margin-top:0">本楼已暂停学生存入。排队登记后不打印标签；恢复存入后会微信提醒你回来。</div>
     <input id="qName" placeholder="准备存放的物品名称" maxlength="30">
     <div class="cats" id="qCats"></div>
     <div class="chips" id="qChips"></div>
@@ -200,6 +210,10 @@
     <button class="previewToggle big grey" style="margin-top:8px">关闭实时预览</button>
   </div>
   <div class="msg" id="takeMsg"></div>
+  <div class="card qrbottom">
+    <img class="qr managerQr" src="/api/manager_qr.png" alt="管理入口二维码">
+    <div class="qrtext">扫码进入管理页面</div>
+  </div>
 </div>
 
 <!-- 取出结果确认页（60 秒无操作默认已取出） -->
@@ -311,7 +325,7 @@ async function refreshHomeState() {
   try { fridge = await (await fetch("/api/fridge_state")).json(); } catch (e) {}
   const lock = document.getElementById("homeLocked");
   lock.style.display = fridge.locked ? "block" : "none";
-  if (fridge.locked) lock.textContent = "⚠ 冰箱已满，暂停存入 · 点「存入物品」可扫码登记排队，宿管会微信提醒你";
+  if (fridge.locked) lock.textContent = "⚠ 已暂停学生存入 · 学生点「存入物品」可扫码登记排队；宿管代存和取出不受影响";
   const keep = addDays(fridge.today || todayISO(), fridge.storage_days || 6);
   document.getElementById("dayline").textContent = fridge.offline
     ? "当前离线：只能离线登记，联网后自动补录"
@@ -381,7 +395,7 @@ async function pollLogin() {
 function stopLoginPoll() { if (loginPoll) { clearInterval(loginPoll); loginPoll = null; } }
 function screenLogout() { session = null; loginTicket = ""; offlineMode = false; goHome(); }
 
-/* ---------- 存入入口：满柜分流去排队；宿管仍可存入 ---------- */
+/* ---------- 存入入口：暂停时学生分流去排队；宿管仍可存入 ---------- */
 async function afterLogin() {
   await refreshHomeState();
   if (fridge.locked && (session.role || "student") === "student") { enterQueue(); return; }
@@ -706,7 +720,7 @@ async function enterTake() {
   await refreshNet();
   await refreshHomeState();
   if (!netOnline) setMsg("takeMsg", "当前离线：取物开锁需要联网，可长按冰箱上的实体应急按键开门", false);
-  else if (fridge.locked) setMsg("takeMsg", "冰箱已满（暂停存入），取出不受影响", true);
+  else if (fridge.locked) setMsg("takeMsg", "已暂停学生存入，取出和继续存放不受影响", true);
   else setMsg("takeMsg", "", true);
 }
 
@@ -839,6 +853,15 @@ setInterval(async () => {
       (s.has_feedback && !s.is_locked) ? "block" : "none";
   } catch (e) {}
 }, 5000);
+
+/* 管理入口二维码未配置时给出提示 */
+document.querySelectorAll("img.managerQr").forEach(img => {
+  img.addEventListener("error", () => {
+    img.style.display = "none";
+    const t = img.parentNode.querySelector(".qrtext");
+    if (t) t.textContent = "管理入口未配置";
+  });
+});
 
 /* 初始进入主页（不占用摄像头） */
 goHome();
