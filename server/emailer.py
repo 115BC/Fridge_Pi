@@ -1,6 +1,6 @@
-"""校园邮箱验证码服务：SMTP 发信 + 验证码生成/校验/限流。
-   凭据只从环境变量读取（SMTP_HOST/PORT/USER/PASSWORD/FROM），不写入仓库或日志。
-   本地未配置 SMTP 时，验证码打印到后端日志（仅开发环境，方便联调）。"""
+"""邮箱验证码服务：SMTP 发信 + 验证码生成/校验/限流。
+   任意邮箱均可接收验证码；凭据只从环境变量读取（SMTP_HOST/PORT/USER/PASSWORD/FROM），
+   不写入仓库或日志。本地未配置 SMTP 时，验证码打印到后端日志（仅开发环境，方便联调）。"""
 import hashlib
 import os
 import re
@@ -11,7 +11,6 @@ from email.message import EmailMessage
 
 import db
 
-SCHOOL_DOMAIN = "@mail.bnu.edu.cn"
 CODE_TTL_MINUTES = 30
 CODE_MAX_ATTEMPTS = 5
 SEND_COOLDOWN_SECONDS = 60
@@ -19,18 +18,20 @@ SEND_DAILY_LIMIT = 10
 
 
 def normalized_email(raw: str) -> str:
-    """校验并返回规范化校园邮箱；学号前缀必须是纯数字。"""
+    """校验并返回规范化邮箱，任意域名均可。"""
     email = (raw or "").strip().lower()
-    if not email.endswith(SCHOOL_DOMAIN):
-        raise ValueError(f"校园邮箱必须以 {SCHOOL_DOMAIN} 结尾")
-    prefix = email[:-len(SCHOOL_DOMAIN)]
-    if not prefix.isdigit():
-        raise ValueError("邮箱前缀必须是纯数字学号")
+    if not email:
+        raise ValueError("请填写邮箱")
+    if len(email) > 128 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise ValueError("邮箱格式不正确")
     return email
 
 
-def student_id_of(email: str) -> str:
-    return email[:-len(SCHOOL_DOMAIN)]
+def normalized_admin_email(raw: str) -> str:
+    """超管维护邮箱：留空表示解绑，其余走通用格式校验。"""
+    if not (raw or "").strip():
+        return ""
+    return normalized_email(raw)
 
 
 def _hash(code: str) -> str:
@@ -129,6 +130,7 @@ def verify_code(email: str, code: str, purpose: str) -> tuple[bool, str]:
     return True, ""
 
 
-def send_random_password(email: str, new_password: str) -> None:
+def send_random_password(email: str, new_password: str, username: str = "") -> None:
+    account = f"登录账号：{username}\n" if username else ""
     send_mail(email, "寝室冰箱管理 - 密码已重置",
-              f"您的网站密码已由管理员重置为：\n{new_password}\n请登录后立即修改。")
+              f"{account}您的网站密码已由管理员重置为：\n{new_password}\n请登录后立即修改。")

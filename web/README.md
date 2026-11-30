@@ -9,7 +9,7 @@
           ↓ FastAPI 后端（云托管域名或自有部署）
           └── users/items/... 与小程序共用，JWT 同格式
 ```
-网站登录用**账号+密码**（内网自用，不依赖微信登录/备案/小程序发布）：后端按 `web_username` 查 users 表、`verify_password` 校验后签发与小程序同格式的 JWT（payload 仍是 openid/role），因此网站拿到 token 能直接调用所有现有业务 API。和小程序的姓名、物品、开锁、改期等操作实时互通。
+网站登录用**学号 + 密码**（学生可用任意邮箱验证码自助注册；宿管/超管账号由超管开通，也可用自定义账号登录）：后端按 `student_id` 或 `web_username` 匹配 users 表、`verify_password` 校验后签发与小程序同格式的 JWT（payload 仍是 openid/role），因此网站拿到 token 能直接调用所有现有业务 API。和小程序的姓名、物品、开锁、改期等操作实时互通。
 
 ## 与小程序的能力差异
 - **扫码**：优先用浏览器 `BarcodeDetector` + 摄像头（需 HTTPS 或 localhost），不支持则弹框手动输入编码

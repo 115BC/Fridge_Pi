@@ -1,4 +1,4 @@
-/* 忘记密码：校园邮箱验证码重置 */
+/* 忘记密码：邮箱验证码重置 */
 (function (w) {
   'use strict';
   const { post, toast } = w.Core;
@@ -6,9 +6,9 @@
   function render(app) {
     app.innerHTML = `<div class="login-wrap"><div class="login-card">
       <div class="login-logo">🔑</div><h1>重置密码</h1>
-      <p class="muted">通过校园邮箱验证码重置登录密码</p>
+      <p class="muted">通过注册邮箱验证码重置登录密码</p>
       <form id="resetForm">
-        <label>校园邮箱</label><input id="fEmail" required placeholder="学号@mail.bnu.edu.cn">
+        <label>邮箱</label><input id="fEmail" type="email" required placeholder="注册时填写的邮箱">
         <label>验证码</label>
         <div style="display:flex;gap:8px">
           <input id="fCode" required placeholder="6位验证码" style="flex:1">
@@ -24,7 +24,7 @@
     let cd = 0;
     $('fSend').onclick = async () => {
       const email = $('fEmail').value.trim();
-      if (!email) return toast('请先填校园邮箱');
+      if (!email) return toast('请先填邮箱');
       if (cd > 0) return;
       try {
         await post('/api/v1/email/send-code', { email, purpose: 'reset' }, false);

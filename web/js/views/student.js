@@ -39,8 +39,8 @@
           <div class="muted">楼宇：${esc(u.building || '待补登记')} · 在库额度：${esc(u.quota || 5)} 件</div>
           ${state.contact ? `<div class="muted" style="margin-top:8px">超管联系方式：${esc(state.contact)}
             <span class="copy" id="copyContact">复制</span></div>` : ''}
-          <div class="muted" style="margin-top:6px">${u.email ? `校园邮箱 ${esc(u.email)} · 学号 ${esc(u.student_id || '-')}`
-            : '<button class="btn btn-ghost btn-sm" id="btnBindEmail">绑定校园邮箱</button>'}</div>
+          <div class="muted" style="margin-top:6px">${u.email ? `邮箱 ${esc(u.email)} · 学号 ${esc(u.student_id || '-')}`
+            : '<button class="btn btn-ghost btn-sm" id="btnBindEmail">绑定邮箱</button>'}</div>
           <div class="muted" style="margin-top:6px">楼宇或姓名有误？联系超管修改。</div>
         </div>
         <div class="card">
@@ -143,8 +143,8 @@
   }
 
   async function bindEmail() {
-    const email = await w.Core.modal({ title: '绑定校园邮箱', content: '学号@mail.bnu.edu.cn（前缀须为纯数字学号）',
-                                       input: true, placeholder: '202411081071@mail.bnu.edu.cn' });
+    const email = await w.Core.modal({ title: '绑定邮箱', content: '任意邮箱均可，用于找回密码',
+                                       input: true, placeholder: 'you@example.com' });
     if (!email || !email.trim()) return;
     try {
       await w.Core.post('/api/v1/email/send-code',
@@ -156,7 +156,7 @@
                                   { email: email.trim(), code: code.trim() });
       const me = await w.Core.get('/api/v1/me');
       store.user = me.user;
-      toast('绑定成功，学号 ' + r.student_id);
+      toast('绑定成功：' + r.email);
       renderBody();
     } catch (e) { toast('绑定失败：' + e.message); }
   }

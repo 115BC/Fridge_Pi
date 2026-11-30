@@ -422,17 +422,21 @@ class WebLoginReq(BaseModel):
 
 @app.post("/api/v1/web/login")
 def web_login(req: WebLoginReq):
-    """网站账号密码登录：按 web_username 查 users，签与小程序相同格式的 JWT。
-    密码哈希只做校验、绝不回传；未开通网站账号的用户返回 401。"""
+    """网站账号密码登录：学生用学号（student_id），宿管/超管也可用自定义账号。
+    显示名允许重名，命中多个同密码账号时要求改用学号登录。"""
     username, password = req.username.strip(), req.password
     if not username or not password:
         raise HTTPException(400, "账号和密码不能为空")
     c = db.conn()
-    row = c.execute("SELECT * FROM users WHERE web_username=?", (username,)).fetchone()
-    if not row or not verify_password(password, row["password_hash"] or ""):
+    rows = c.execute("SELECT * FROM users WHERE student_id=? OR web_username=?",
+                     (username, username)).fetchall()
+    rows = [r for r in rows if r["openid"] != UNCLAIMED_OPENID]
+    matched = [r for r in rows if verify_password(password, r["password_hash"] or "")]
+    if len(matched) > 1:
+        raise HTTPException(400, "存在重名账号，请改用学号登录")
+    if not matched:
         raise HTTPException(401, "账号或密码错误")
-    if row["openid"] == UNCLAIMED_OPENID:
-        raise HTTPException(401, "该账号不可登录")
+    row = matched[0]
     token = make_jwt(row["openid"], row["role"], CFG["security"]["jwt_secret"],
                      CFG["security"]["jwt_expire_hours"])
     return {"token": token, "role": row["role"], "user": public_user(dict(row)),
@@ -464,6 +468,58 @@ class WebAccountReq(BaseModel):
     password: str
     must_change_password: bool = False
     openid: str = ""          # 仅 Pi 通道的 bootstrap 端点用：按 openid 找用户
+
+
+class CreateUserReq(BaseModel):
+    web_username: str
+    password: str
+    name: str
+    room: str
+    building: str
+    role: str = "manager"
+    quota: int = 5
+    email: str = ""
+    student_id: str = ""
+    phone: str = ""
+
+
+@app.post("/api/v1/admin/users")
+def create_user(req: CreateUserReq, admin: dict = Depends(admin_dep)):
+    """超管新增独立网站账号，默认宿管，不依赖已有小程序用户。"""
+    username = req.web_username.strip()
+    name, room, building = req.name.strip(), req.room.strip(), req.building.strip()
+    if not username or not name or not room or not building:
+        raise HTTPException(400, "登录名、姓名、寝室和楼宇不能为空")
+    if msg := validate_password(req.password):
+        raise HTTPException(400, msg)
+    if req.role not in ("student", "manager", "admin"):
+        raise HTTPException(400, "非法角色")
+    if not (1 <= req.quota <= 50):
+        raise HTTPException(400, "额度需在 1~50 件之间")
+    try:
+        email = emailer.normalized_admin_email(req.email)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    c = db.conn()
+    if not c.execute("SELECT name FROM buildings WHERE name=?", (building,)).fetchone():
+        raise HTTPException(400, "楼宇不存在")
+    if c.execute("SELECT id FROM users WHERE web_username=?", (username,)).fetchone():
+        raise HTTPException(400, "网站账号已被占用")
+    student_id = req.student_id.strip() or None
+    if student_id and c.execute("SELECT id FROM users WHERE student_id=?", (student_id,)).fetchone():
+        raise HTTPException(400, "学号已被其他账号占用")
+    openid = f"web-{uuid.uuid4().hex}"
+    cur = c.execute(
+        "INSERT INTO users(openid,name,room,phone,role,building,web_username,password_hash,"
+        "must_change_password,email,student_id,email_verified,quota) "
+        "VALUES(?,?,?,?,?,?,?,?,1,?,?,0,?)",
+        (openid, name, room, req.phone.strip(), req.role, building, username,
+         hash_password(req.password), email, student_id, req.quota))
+    user = public_user(dict(c.execute("SELECT * FROM users WHERE id=?",
+                                      (cur.lastrowid,)).fetchone()))
+    db.log_event("admin_user_create", admin["openid"],
+                 f"user#{user['id']} {username} role={req.role} building={building}")
+    return {"ok": True, "user": user}
 
 
 @app.post("/api/v1/admin/users/{user_id}/web-account")
@@ -516,7 +572,7 @@ def web_account_init(req: WebAccountReq, x_pi_secret: Optional[str] = Header(Non
             "name": row["name"], "role": row["role"]}
 
 
-# ---------- 校园邮箱：注册 / 绑定 / 重置密码（web-only 分支） ----------
+# ---------- 邮箱：注册 / 绑定 / 重置密码（web-only 分支） ----------
 class SendCodeReq(BaseModel):
     email: str
     purpose: str   # register | bind | reset
@@ -524,7 +580,7 @@ class SendCodeReq(BaseModel):
 
 @app.post("/api/v1/email/send-code")
 def send_email_code(req: SendCodeReq):
-    """发送校园邮箱验证码。错误提示统一，避免枚举账号。"""
+    """发送邮箱验证码（任意域名）。错误提示统一，避免枚举账号。"""
     if req.purpose not in ("register", "bind", "reset"):
         raise HTTPException(400, "验证码用途非法")
     try:
@@ -540,14 +596,19 @@ def send_email_code(req: SendCodeReq):
         raise HTTPException(400, "该邮箱已注册")
     if req.purpose == "bind" and exists:
         raise HTTPException(400, "该邮箱已被绑定")
-    if req.purpose == "reset" and not exists:
-        raise HTTPException(400, "该邮箱未绑定账号")
+    if req.purpose == "reset":
+        count = c.execute("SELECT COUNT(*) FROM users WHERE email=?", (email,)).fetchone()[0]
+        if count == 0:
+            raise HTTPException(400, "该邮箱未绑定账号")
+        if count > 1:
+            raise HTTPException(400, "该邮箱绑定多个账号，无法通过邮箱找回，请联系超管")
     emailer.send_code(email, req.purpose)
     return {"ok": True, "email": email}
 
 
 class RegisterReq(BaseModel):
     name: str
+    student_id: str
     room: str
     email: str
     code: str
@@ -556,10 +617,13 @@ class RegisterReq(BaseModel):
 
 @app.post("/api/v1/web/register")
 def web_register(req: RegisterReq):
-    """邮箱验证码注册：学号=邮箱纯数字前缀=登录名。"""
+    """邮箱验证码注册：任意邮箱可注册；学号用于登录，姓名作为网站显示名。"""
     name, room = req.name.strip(), req.room.strip()
-    if not name or not room:
-        raise HTTPException(400, "姓名和寝室号不能为空")
+    sid = req.student_id.strip()
+    if not name or not room or not sid:
+        raise HTTPException(400, "姓名、学号和寝室号不能为空")
+    if not re.fullmatch(r"[0-9A-Za-z_-]{4,32}", sid):
+        raise HTTPException(400, "学号格式不正确（4~32位数字或字母）")
     if msg := validate_password(req.password):
         raise HTTPException(400, msg)
     try:
@@ -569,11 +633,11 @@ def web_register(req: RegisterReq):
     ok, msg = emailer.verify_code(email, req.code, "register")
     if not ok:
         raise HTTPException(400, msg)
-    sid = emailer.student_id_of(email)
     c = db.conn()
-    if c.execute("SELECT id FROM users WHERE student_id=? OR email=? OR web_username=?",
-                 (sid, email, sid)).fetchone():
-        raise HTTPException(400, "该学号或邮箱已注册")
+    if c.execute("SELECT id FROM users WHERE student_id=?", (sid,)).fetchone():
+        raise HTTPException(400, "该学号已注册")
+    if c.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone():
+        raise HTTPException(400, "该邮箱已注册")
     openid = f"web-{sid}"
     if c.execute("SELECT id FROM users WHERE openid=?", (openid,)).fetchone():
         openid = f"web-{sid}-{uuid.uuid4().hex[:6]}"
@@ -581,7 +645,7 @@ def web_register(req: RegisterReq):
         "INSERT INTO users(openid,name,room,role,web_username,password_hash,"
         "email,student_id,email_verified,must_change_password) "
         "VALUES(?,?,?,'student',?,?,?,?,1,0)",
-        (openid, name, room, sid, hash_password(req.password), email, sid))
+        (openid, name, room, name, hash_password(req.password), email, sid))
     user = public_user(dict(c.execute("SELECT * FROM users WHERE id=?",
                                       (cur.lastrowid,)).fetchone()))
     token = make_jwt(openid, "student", CFG["security"]["jwt_secret"],
@@ -598,7 +662,7 @@ class BindEmailReq(BaseModel):
 
 @app.post("/api/v1/web/bind-email")
 def web_bind_email(req: BindEmailReq, user: dict = Depends(me_dep)):
-    """已有账号补绑校园邮箱：验证邮箱后写入 email/student_id，不动姓名寝室。"""
+    """已有账号补绑邮箱（任意域名）：只写 email，不动学号、姓名寝室。"""
     try:
         email = emailer.normalized_email(req.email)
     except ValueError as e:
@@ -606,16 +670,15 @@ def web_bind_email(req: BindEmailReq, user: dict = Depends(me_dep)):
     ok, msg = emailer.verify_code(email, req.code, "bind")
     if not ok:
         raise HTTPException(400, msg)
-    sid = emailer.student_id_of(email)
     c = db.conn()
-    dup = c.execute("SELECT id FROM users WHERE (email=? OR student_id=?) AND id<>?",
-                    (email, sid, user["id"])).fetchone()
+    dup = c.execute("SELECT id FROM users WHERE email=? AND id<>?",
+                    (email, user["id"])).fetchone()
     if dup:
-        raise HTTPException(400, "该邮箱或学号已被其他账号绑定")
-    c.execute("UPDATE users SET email=?, student_id=?, email_verified=1 WHERE id=?",
-              (email, sid, user["id"]))
-    db.log_event("web_bind_email", user["openid"], f"绑定校园邮箱 {email} 学号{sid}")
-    return {"ok": True, "email": email, "student_id": sid}
+        raise HTTPException(400, "该邮箱已被其他账号绑定")
+    c.execute("UPDATE users SET email=?, email_verified=1 WHERE id=?",
+              (email, user["id"]))
+    db.log_event("web_bind_email", user["openid"], f"绑定邮箱 {email}")
+    return {"ok": True, "email": email}
 
 
 class ResetPasswordReq(BaseModel):
@@ -636,9 +699,11 @@ def web_reset_password(req: ResetPasswordReq):
     ok, msg = emailer.verify_code(email, req.code, "reset")
     if not ok:
         raise HTTPException(400, msg)
-    row = db.conn().execute("SELECT id, openid FROM users WHERE email=?", (email,)).fetchone()
-    if not row:
-        raise HTTPException(400, "该邮箱未绑定账号")
+    matched = db.conn().execute(
+        "SELECT id, openid FROM users WHERE email=?", (email,)).fetchall()
+    if len(matched) != 1:
+        raise HTTPException(400, "该邮箱未绑定账号或绑定多个账号，无法确认登录账号")
+    row = matched[0]
     db.conn().execute("UPDATE users SET password_hash=?, must_change_password=0 WHERE id=?",
                       (hash_password(req.new_password), row["id"]))
     db.log_event("web_reset_password", row["openid"], "通过邮箱验证码重置密码")
@@ -647,13 +712,13 @@ def web_reset_password(req: ResetPasswordReq):
 
 @app.post("/api/v1/admin/users/{user_id}/reset-password")
 def admin_reset_password(user_id: int, admin: dict = Depends(admin_dep)):
-    """超管重置任意用户密码：生成随机密码发到学生邮箱，响应不回传（超管不可见）。"""
+    """超管按账号 ID 重置密码：随机密码发到该账号邮箱，响应不回传。"""
     c = db.conn()
     row = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
     if not row:
         raise HTTPException(404, "用户不存在")
     if not row["email"]:
-        raise HTTPException(400, "该用户未绑定校园邮箱，无法邮件重置密码")
+        raise HTTPException(400, "该用户未绑定邮箱，无法邮件重置密码")
     # 保证含大写、小写、数字（规则校验见 auth.validate_password）
     alphabet_lower = string.ascii_lowercase
     chars = [secrets.choice(string.ascii_uppercase), secrets.choice(alphabet_lower),
@@ -663,11 +728,11 @@ def admin_reset_password(user_id: int, admin: dict = Depends(admin_dep)):
     new_pw = "".join(chars)
     c.execute("UPDATE users SET password_hash=?, must_change_password=1 WHERE id=?",
               (hash_password(new_pw), user_id))
-    emailer.send_random_password(row["email"], new_pw)
+    emailer.send_random_password(row["email"], new_pw, row["web_username"] or "")
     db.log_event("admin_reset_password", admin["openid"],
                  f"user#{user_id} {row['name']} 随机密码已发至 {row['email']}")
     return {"ok": True, "email": row["email"],
-            "detail": "新密码已发送到该用户校园邮箱，超管不可见"}
+            "detail": "新密码已发送到该用户邮箱，超管不可见"}
 
 
 @app.get("/api/v1/me")
@@ -686,10 +751,16 @@ def update_me(req: ProfileReq, user: dict = Depends(me_dep)):
     name, room = req.name.strip(), req.room.strip()
     if not name or not room:
         raise HTTPException(400, "姓名和寝室号都不能为空")
-    db.conn().execute("UPDATE users SET name=?, room=? WHERE id=?",
-                      (name, room, user["id"]))
+    c = db.conn()
+    if user["role"] == "student":
+        # 学生显示名跟姓名同步，管理页始终展示真实姓名
+        c.execute("UPDATE users SET name=?, room=?, web_username=? WHERE id=?",
+                  (name, room, name, user["id"]))
+    else:
+        c.execute("UPDATE users SET name=?, room=? WHERE id=?",
+                  (name, room, user["id"]))
     db.log_event("profile_edit", user["openid"], f"{name} {room}")
-    row = db.conn().execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+    row = c.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
     return {"user": public_user(dict(row))}
 
 
@@ -784,10 +855,13 @@ def _building_fridge(user: dict, fallback: str) -> str:
 
 @app.post("/api/v1/items")
 async def create_item(req: ItemReq, user: dict = Depends(me_dep)):
+    fridge_id = _building_fridge(user, req.fridge_id)
+    if user["role"] == "student" and fridge_locked(fridge_id):
+        raise HTTPException(403, "本楼冰箱已暂停学生存入，请先登记排队")
     enforce_quota(user["id"], user["role"])
     keep = req.expire_at or batch.keep_until(date.today(), storage_days())
     return await new_item(req.name, req.category, req.quantity, keep,
-                          _building_fridge(user, req.fridge_id), user["id"], user["openid"])
+                          fridge_id, user["id"], user["openid"])
 
 
 @app.post("/api/v1/items/{code}/claim")
@@ -1298,13 +1372,19 @@ def admin_edit_user(user_id: int, req: AdminEditUserReq,
     if "building" in data and data["building"] and not c.execute(
             "SELECT name FROM buildings WHERE name=?", (data["building"],)).fetchone():
         raise HTTPException(400, "楼宇不存在")
-    if "email" in data and data["email"]:
+    if "email" in data:
         try:
-            data["email"] = emailer.normalized_email(data["email"])
+            data["email"] = emailer.normalized_admin_email(data["email"])
         except ValueError as e:
             raise HTTPException(400, str(e))
-    for field in ("email", "student_id", "web_username"):
+        if data["email"] != (row["email"] or ""):
+            data["email_verified"] = 0
+    for field in ("student_id", "web_username"):
+        if field in data:
+            data[field] = (data[field] or "").strip() or None
         if field in data and data[field]:
+            if field == "web_username" and data.get("role", row["role"]) == "student":
+                continue        # 学生显示名允许重名，登录凭据是学号
             dup = c.execute(f"SELECT id FROM users WHERE {field}=? AND id<>?",
                             (data[field], user_id)).fetchone()
             if dup:
@@ -1506,21 +1586,22 @@ async def kiosk_create_item(req: KioskItemReq, _: None = Depends(_pi_auth)):
         raise HTTPException(400, "请先在屏幕上扫码登录后再登记")
     role_row = db.conn().execute("SELECT role FROM users WHERE id=?", (user["id"],)).fetchone()
     role = role_row["role"] if role_row else "student"
-    if role == "student" and fridge_locked(req.fridge_id):
-        raise HTTPException(403, "冰箱已满，暂停存入，请点「登记排队」")
+    fridge_id = _building_fridge(user, req.fridge_id) if role == "student" else req.fridge_id
+    if role == "student" and fridge_locked(fridge_id):
+        raise HTTPException(403, "本楼冰箱已暂停学生存入，请点「登记排队」")
     keep = req.expire_at or batch.keep_until(date.today(), storage_days())
     if role in ("manager", "admin"):
         # 宿管/超管登记的多为无主物品：挂"未认领"名下，入库后直接进待认领区
         owner = ensure_unclaimed_user()
         d = await new_item(req.name, req.category, req.quantity, keep,
-                           req.fridge_id, owner["id"], f"kiosk-mgr:{user['name']}",
+                           fridge_id, owner["id"], f"kiosk-mgr:{user['name']}",
                            status="awaiting_scan")
         d["owner_name"], d["room"] = owner["name"], owner["room"]
         d["will_be"] = "pending_claim"
     else:
         enforce_quota(user["id"], role)
         d = await new_item(req.name, req.category, req.quantity, keep,
-                           req.fridge_id, user["id"], f"kiosk:{user['name']}",
+                           fridge_id, user["id"], f"kiosk:{user['name']}",
                            status="awaiting_scan")
         d["owner_name"], d["room"] = user["name"], user["room"]
         d["will_be"] = "active"
@@ -1543,6 +1624,11 @@ def kiosk_confirm_store(code: str, _: None = Depends(_pi_auth)):
                 "keep_until": row["expire_at"]}
     if row["status"] != "awaiting_scan":
         raise HTTPException(400, "该标签已作废，请重新登记")
+    if fridge_locked(row["fridge_id"]):
+        owner = db.conn().execute("SELECT role FROM users WHERE id=?",
+                                  (row["user_id"],)).fetchone()
+        if row["user_id"] != ensure_unclaimed_user()["id"] and owner and owner["role"] == "student":
+            raise HTTPException(403, "本楼冰箱已暂停学生存入，请先登记排队")
     try:
         created = datetime.strptime(str(row["created_at"])[:19], "%Y-%m-%d %H:%M:%S")
     except ValueError:
@@ -1817,11 +1903,11 @@ class FridgeLockReq(BaseModel):
 
 @app.post("/api/v1/fridge/lock")
 async def set_fridge_lock(req: FridgeLockReq, user: dict = Depends(manager_dep)):
-    """线上加锁（冰箱已满）：只拦学生存入，取出/查看不受影响。解除时自动通知排队学生。"""
+    """暂停学生存入：宿管代存、取出和继续存放不受影响；恢复时通知排队学生。"""
     fridge = _resolve_fridge(req.fridge_id, req.building)
     db.set_setting(f"fridge_locked:{fridge}", "1" if req.locked else "0")
     db.log_event("fridge_lock", user["openid"],
-                 f"{fridge} -> {'已满上锁' if req.locked else '解除上锁'}")
+                 f"{fridge} -> {'暂停学生存入' if req.locked else '恢复学生存入'}")
     notified = 0
     if not req.locked:
         notified = await notify_queue(fridge, user["openid"])

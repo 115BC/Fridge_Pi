@@ -22,14 +22,15 @@ CREATE TABLE IF NOT EXISTS users(
   room TEXT DEFAULT '',
   phone TEXT DEFAULT '',
   role TEXT NOT NULL DEFAULT 'student',   -- student | manager | admin
-  web_username TEXT UNIQUE,               -- 网站登录名（NULL=未开通）
+  web_username TEXT,                      -- 网站显示名（学生=真实姓名，可重名；NULL=未开通）
   password_hash TEXT DEFAULT '',          -- pbkdf2$salt$hash
   must_change_password INTEGER DEFAULT 0,
-  email TEXT UNIQUE,                      -- 校园邮箱 xxx@mail.bnu.edu.cn
-  student_id TEXT UNIQUE,                 -- 邮箱前缀纯数字学号
+  email TEXT,                         -- 任意邮箱；自助流程在业务层保证唯一
+  student_id TEXT UNIQUE,                 -- 学号：注册必填，学生登录凭据
   email_verified INTEGER DEFAULT 0,
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
+CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
 CREATE TABLE IF NOT EXISTS email_codes(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   email TEXT NOT NULL,
@@ -131,14 +132,15 @@ CREATE TABLE IF NOT EXISTS users(
   room VARCHAR(64) DEFAULT '',
   phone VARCHAR(32) DEFAULT '',
   role VARCHAR(16) NOT NULL DEFAULT 'student',
-  web_username VARCHAR(64) UNIQUE,
+  web_username VARCHAR(64),
   password_hash VARCHAR(255) DEFAULT '',
   must_change_password TINYINT DEFAULT 0,
-  email VARCHAR(128) UNIQUE,
+  email VARCHAR(128),
   student_id VARCHAR(32) UNIQUE,
   email_verified TINYINT DEFAULT 0,
   quota INT NOT NULL DEFAULT 5,
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_users_email (email)
 );
 CREATE TABLE IF NOT EXISTS email_codes(
   id INT PRIMARY KEY AUTO_INCREMENT,
@@ -355,6 +357,105 @@ def conn():
     return c
 
 
+def _sqlite_single_col_unique(c, table: str, column: str) -> bool:
+    for idx in c.execute(f"PRAGMA index_list({table})").fetchall():
+        if not idx[2]:
+            continue
+        name = str(idx[1]).replace('"', '""')
+        cols = [r[2] for r in c.execute(f'PRAGMA index_info("{name}")').fetchall()]
+        if cols == [column]:
+            return True
+    return False
+
+
+def _sqlite_fix_users_constraints(c):
+    """邮箱允许重复、学生显示名允许重名：去掉 users 单列唯一索引（老库重建表）。"""
+    if not (_sqlite_single_col_unique(c, "users", "email") or
+            _sqlite_single_col_unique(c, "users", "web_username")):
+        return
+
+    c.execute("PRAGMA foreign_keys=OFF")
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        c.execute("""CREATE TABLE users_new(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          openid TEXT UNIQUE NOT NULL,
+          name TEXT DEFAULT '',
+          room TEXT DEFAULT '',
+          phone TEXT DEFAULT '',
+          role TEXT NOT NULL DEFAULT 'student',
+          web_username TEXT,
+          password_hash TEXT DEFAULT '',
+          must_change_password INTEGER DEFAULT 0,
+          email TEXT,
+          student_id TEXT UNIQUE,
+          email_verified INTEGER DEFAULT 0,
+          created_at TEXT DEFAULT (datetime('now','localtime')),
+          quota INTEGER NOT NULL DEFAULT 5,
+          building TEXT DEFAULT ''
+        )""")
+        old_cols = {r[1] for r in c.execute("PRAGMA table_info(users)").fetchall()}
+        new_cols = [r[1] for r in c.execute("PRAGMA table_info(users_new)").fetchall()]
+        cols = [col for col in new_cols if col in old_cols]
+        quoted = ",".join(f'"{col}"' for col in cols)
+        c.execute(f"INSERT INTO users_new({quoted}) SELECT {quoted} FROM users")
+        c.execute("DROP TABLE users")
+        c.execute("ALTER TABLE users_new RENAME TO users")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)")
+        c.execute("COMMIT")
+    except Exception:
+        c.execute("ROLLBACK")
+        raise
+    finally:
+        c.execute("PRAGMA foreign_keys=ON")
+
+
+def _mysql_remove_email_unique(c):
+    rows = c.execute(
+        "SELECT index_name AS index_name, non_unique AS non_unique, "
+        "seq_in_index AS seq_in_index FROM information_schema.statistics "
+        "WHERE table_schema=DATABASE() AND table_name='users' AND column_name='email'"
+    ).fetchall()
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row["index_name"], []).append(row)
+    has_plain_index = False
+    for name, items in grouped.items():
+        single = len(items) == 1 and items[0]["seq_in_index"] == 1
+        if not single:
+            continue
+        if items[0]["non_unique"]:
+            has_plain_index = True
+            continue
+        quoted = str(name).replace("`", "``")
+        c.execute(f"ALTER TABLE users DROP INDEX `{quoted}`")
+    if not has_plain_index:
+        c.execute("CREATE INDEX idx_users_email ON users(email)")
+
+
+def _mysql_relax_web_username_unique(c):
+    rows = c.execute(
+        "SELECT index_name AS index_name, non_unique AS non_unique, "
+        "seq_in_index AS seq_in_index FROM information_schema.statistics "
+        "WHERE table_schema=DATABASE() AND table_name='users' AND column_name='web_username'"
+    ).fetchall()
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row["index_name"], []).append(row)
+    for name, items in grouped.items():
+        single = len(items) == 1 and items[0]["seq_in_index"] == 1
+        if single and not items[0]["non_unique"]:
+            quoted = str(name).replace("`", "``")
+            c.execute(f"ALTER TABLE users DROP INDEX `{quoted}`")
+
+
+def _migrate_web_username_to_name(c):
+    """老学生账号的网站账号原本是学号，改为真实姓名用于管理页展示（登录仍用学号）。"""
+    c.execute("UPDATE users SET web_username=name WHERE role='student' "
+              "AND name<>'' AND web_username<>'' AND student_id<>'' "
+              "AND web_username=student_id")
+
+
 def init():
     if USING_MYSQL:
         c = conn()
@@ -373,10 +474,10 @@ def init():
             c.execute("ALTER TABLE unlock_commands ADD COLUMN actor VARCHAR(64) DEFAULT ''")
         except Exception:
             pass
-        for col, ddl in (("web_username", "VARCHAR(64) UNIQUE"),
+        for col, ddl in (("web_username", "VARCHAR(64)"),
                          ("password_hash", "VARCHAR(255) DEFAULT ''"),
                          ("must_change_password", "TINYINT DEFAULT 0"),
-                         ("email", "VARCHAR(128) UNIQUE"),
+                         ("email", "VARCHAR(128)"),
                          ("student_id", "VARCHAR(32) UNIQUE"),
                          ("email_verified", "TINYINT DEFAULT 0")):
             try:
@@ -395,6 +496,8 @@ def init():
                 c.execute(f"ALTER TABLE pi_nodes ADD COLUMN {col} {ddl}")
             except Exception:
                 pass
+        _mysql_remove_email_unique(c)
+        _mysql_relax_web_username_unique(c)
     else:
         with conn() as c:
             c.executescript(SCHEMA)
@@ -440,6 +543,8 @@ def init():
                     c.execute(sql)
                 except sqlite3.OperationalError:
                     pass
+            _sqlite_fix_users_constraints(c)
+    _migrate_web_username_to_name(conn())
     # 老数据回填：存放日期取登记日期，批次编号按同一公式重算（幂等）
     import batch
     c = conn()

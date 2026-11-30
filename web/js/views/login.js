@@ -8,16 +8,16 @@
       <div class="login-card">
         <div class="login-logo">❄</div>
         <h1>${esc(w.WEB_CONFIG.APP_TITLE)}</h1>
-        <p class="muted">校园邮箱注册 · 账号密码登录</p>
+        <p class="muted">学号 + 密码登录 · 任意邮箱可注册</p>
         <form id="loginForm">
-          <label>网站账号</label>
+          <label>学号</label>
           <input id="username" autocomplete="username" placeholder="学号，如202410001000" value="${esc(store.savedAccount)}" required>
           <label>密码</label>
           <input id="password" type="password" autocomplete="current-password" placeholder="请输入密码" required>
           <label class="checkbox"><input type="checkbox" id="remember" ${store.remember ? 'checked' : ''}> 记住账号</label>
           <button class="btn btn-primary btn-block" type="submit">登 录</button>
         </form>
-        <div class="login-tip">注册：学号@mail.bnu.edu.cn 校园邮箱验证码自助开通；旧账号可找超管开通。</div>
+        <div class="login-tip">注册：任意邮箱验证码自助开通；登录使用学号，姓名显示在管理页面。</div>
         <div class="btn-row" style="margin-top:10px">
           <button type="button" class="btn btn-ghost btn-sm" id="goRegister">注册账号</button>
           <button type="button" class="btn btn-ghost btn-sm" id="goForgot">忘记密码</button>

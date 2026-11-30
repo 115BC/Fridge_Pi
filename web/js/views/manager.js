@@ -31,7 +31,7 @@
     box.innerHTML = `
       <div class="tabs">${tabs.map(([k, n]) =>
         `<button class="tab ${S.section === k ? 'on' : ''}" data-s="${k}">${n}</button>`).join('')}</div>
-      ${S.unlockTip ? `<div class="card" style="color:${S.unlockTip.startsWith('冰箱已') ? 'var(--success)' : 'var(--danger)'}">${esc(S.unlockTip)}</div>` : ''}
+      ${S.unlockTip ? `<div class="card" style="color:${S.unlockTip.startsWith('已暂停') ? 'var(--success)' : 'var(--danger)'}">${esc(S.unlockTip)}</div>` : ''}
       <div class="toolbar card" style="margin-bottom:14px">
         <span class="muted">楼宇</span>
         <select id="mBuilding"><option value="">全部楼宇</option>
@@ -49,6 +49,56 @@
   function currentFridge() {
     const b = S.buildings.find(x => x.name === S.building);
     return b ? b.fridge_id : 'fridge-01';
+  }
+
+  function buildingOptions(selected) {
+    return `<option value="">请选择楼宇</option>` + S.buildings.map(b =>
+      `<option value="${esc(b.name)}" ${b.name === selected ? 'selected' : ''}>${esc(b.name)}</option>`
+    ).join('');
+  }
+
+  function roleOptions(selected) {
+    return Object.entries(ROLES).map(([value, label]) =>
+      `<option value="${esc(value)}" ${value === selected ? 'selected' : ''}>${esc(label)}</option>`
+    ).join('');
+  }
+
+  function openFormModal({ title, fields, confirmText = '保存', onSubmit }) {
+    return new Promise(resolve => {
+      const mask = document.createElement('div');
+      mask.className = 'modal-mask';
+      mask.innerHTML = `<div class="modal" style="max-width:620px">
+        <div class="modal-title">${esc(title)}</div>
+        <div class="grid g2" style="gap:10px">${fields.map(f => {
+          const control = f.type === 'select'
+            ? `<select data-f="${esc(f.key)}">${f.options || ''}</select>`
+            : `<input data-f="${esc(f.key)}" type="${esc(f.type || 'text')}" value="${esc(f.value || '')}" placeholder="${esc(f.placeholder || '')}" ${f.disabled ? 'disabled' : ''}>`;
+          return `<div><label>${esc(f.label)}</label>${control}</div>`;
+        }).join('')}</div>
+        <div class="modal-actions" style="margin-top:14px">
+          <button class="btn btn-ghost" data-act="cancel">取消</button>
+          <button class="btn btn-primary" data-act="save">${esc(confirmText)}</button>
+        </div></div>`;
+      document.body.appendChild(mask);
+      const close = value => { mask.remove(); resolve(value); };
+      mask.onclick = async e => {
+        const act = e.target.dataset.act;
+        if (act === 'cancel' || e.target === mask) return close(null);
+        if (act !== 'save') return;
+        const data = {};
+        for (const f of fields) {
+          const input = mask.querySelector(`[data-f="${f.key}"]`);
+          if (!input || input.disabled) continue;
+          let value = input.value.trim();
+          if (f.type === 'number') value = Number(value);
+          if (f.required && (value === '' || value == null)) return toast(`${f.label}不能为空`);
+          if (f.includeEmpty === false && value === '') continue;
+          data[f.key] = value;
+        }
+        try { close(await onSubmit(data)); }
+        catch (err) { toast('失败：' + err.message); }
+      };
+    });
   }
 
   async function loadSection() {
@@ -89,7 +139,7 @@
           <span>正常 <b class="badge badge-green">${S.counts.green || 0}</b></span>
           <span>超期未处理 <b>${S.escCount}</b></span>
         </div>
-        <div class="muted" style="margin-top:8px">${S.fridge && S.fridge.locked ? '冰箱已满（已上锁）' : '冰箱正常'} ·
+        <div class="muted" style="margin-top:8px">${S.fridge && S.fridge.locked ? '已暂停学生存入' : '冰箱正常'} ·
           排队 ${S.fridge && S.fridge.queue_count || 0} 人 · 未处理呼叫 ${S.fridge && S.fridge.open_calls || 0} ·
           容量 ${S.cap ? (S.cap.used_ml / 1000).toFixed(1) + '/' + (S.cap.capacity_ml / 1000).toFixed(0) + 'L (' + S.cap.util_pct + '%)' : '-'}</div>
       </div>
@@ -301,13 +351,14 @@
           <button class="btn btn-primary btn-sm" id="btnAddBuilding">新增楼宇</button>
           <button class="btn btn-ghost btn-sm" id="btnContact">设联系方式</button></div>
         <div class="muted">${S.buildings.map(b => `${esc(b.name)}→${esc(b.fridge_id)} <button class="btn btn-danger btn-sm" data-delb="${esc(b.name)}">删</button>`).join(' ')}</div></div>` : ''}
-      <div class="card"><div class="card-title">学生列表（${S.users.length}）</div>
+      <div class="card"><div class="hd"><div class="card-title" style="margin:0">学生列表（${S.users.length}）</div>
+        ${isA ? '<button class="btn btn-primary btn-sm" id="btnCreateUser">新增账号</button>' : ''}</div>
         <div class="toolbar"><input id="uQ" placeholder="搜索姓名/寝室" value="${esc(S.q)}"></div>
-        <div class="table-wrap"><table><thead><tr><th>姓名/寝室</th><th>楼宇</th><th>角色</th><th>额度</th><th>网站账号/学号</th><th>校园邮箱</th><th>操作</th></tr></thead><tbody>
+        <div class="table-wrap"><table><thead><tr><th>姓名/寝室</th><th>楼宇</th><th>角色</th><th>额度</th><th>显示名/学号</th><th>邮箱</th><th>操作</th></tr></thead><tbody>
         ${S.users.map(u => `<tr><td class="t1" data-label="姓名/寝室"><b>${esc(u.name)}</b><div class="muted">${esc(u.room)} · ${esc(u.openid)}</div></td>
           <td data-label="楼宇">${esc(u.building || '未分楼')}</td><td data-label="角色">${ROLES[u.role] || u.role}</td><td data-label="额度">${esc(u.quota || 5)}</td>
-          <td data-label="网站账号/学号">${esc(u.web_username || '-')}<div class="muted">${esc(u.student_id || '')}</div></td>
-          <td data-label="校园邮箱">${esc(u.email || '未绑定')}</td><td data-label="操作"><div class="row-actions">
+          <td data-label="显示名/学号">${esc(u.web_username || '-')}<div class="muted">${esc(u.student_id || '')}</div></td>
+          <td data-label="邮箱">${esc(u.email || '未绑定')}</td><td data-label="操作"><div class="row-actions">
             <button class="btn btn-ghost btn-sm" data-act="profile" data-id="${u.id}" data-name="${esc(u.name)}" data-room="${esc(u.room)}">改资料</button>
             ${isA ? `<button class="btn btn-ghost btn-sm" data-act="building" data-id="${u.id}" data-building="${esc(u.building)}">改楼</button>
             <button class="btn btn-ghost btn-sm" data-act="role" data-id="${u.id}" data-role="${u.role}">改角色</button>` : ''}
@@ -322,43 +373,55 @@
   function editAllUser(id, box) {
     const u = S.users.find(x => x.id == id);
     if (!u) return toast('用户不存在');
-    const mask = document.createElement('div');
-    mask.className = 'modal-mask';
-    mask.innerHTML = `<div class="modal" style="max-width:560px">
-      <div class="modal-title">超管编辑：${esc(u.name)}（密码不可改，请用"邮件重置密码"）</div>
-      <div class="grid g2" style="gap:6px">
-        ${[['name','姓名',u.name],['room','寝室号',u.room],['building','楼宇',u.building],
-           ['role','角色(student/manager/admin)',u.role],['quota','额度',u.quota],
-           ['email','校园邮箱',u.email],['student_id','学号',u.student_id],
-           ['web_username','网站登录名',u.web_username],['phone','电话',u.phone]]
-          .map(([k,label,v]) => `<div><label>${esc(label)}</label><input data-f="${k}" value="${esc(v || '')}"></div>`).join('')}
-      </div>
-      <div class="modal-actions" style="margin-top:14px">
-        <button class="btn btn-ghost" data-act="cancel">取消</button>
-        <button class="btn btn-primary" data-act="save">保存</button>
-      </div></div>`;
-    document.body.appendChild(mask);
-    mask.onclick = async e => {
-      const act = e.target.dataset.act;
-      if (act === 'cancel' || e.target === mask) return mask.remove();
-      if (act !== 'save') return;
-      const data = {};
-      mask.querySelectorAll('[data-f]').forEach(inp => {
-        const v = inp.value.trim();
-        if (v !== '') data[inp.dataset.f] = inp.dataset.f === 'quota' ? Number(v) : v;
-      });
-      if (!data.name || !data.room) return toast('姓名和寝室号不能为空');
-      try {
+    return openFormModal({
+      title: `超管编辑：${u.name}`,
+      fields: [
+        { key: 'name', label: '姓名', value: u.name, required: true },
+        { key: 'room', label: '寝室号', value: u.room, required: true },
+        { key: 'building', label: '楼宇', type: 'select', options: buildingOptions(u.building) },
+        { key: 'role', label: '角色', type: 'select', options: roleOptions(u.role) },
+        { key: 'quota', label: '额度', type: 'number', value: u.quota || 5 },
+        { key: 'email', label: '邮箱（任意，可重复）', value: u.email },
+        { key: 'student_id', label: '学号', value: u.student_id, includeEmpty: false },
+        { key: 'web_username', label: '网站显示名（学生默认姓名）', value: u.web_username, includeEmpty: false },
+        { key: 'phone', label: '电话', value: u.phone, includeEmpty: false }
+      ],
+      onSubmit: async data => {
         await post(`/api/v1/admin/users/${id}/edit`, data);
-        mask.remove(); toast('已保存'); loadStudents(box);
-      } catch (err) { toast('失败：' + err.message); }
-    };
+        toast('已保存'); loadStudents(box);
+      }
+    });
+  }
+
+  function createUser(box) {
+    return openFormModal({
+      title: '新增账号',
+      confirmText: '创建账号',
+      fields: [
+        { key: 'web_username', label: '网站账号（登录名）', required: true, placeholder: '学生建议填学号' },
+        { key: 'password', label: '初始密码', type: 'password', required: true, placeholder: w.Core.PASSWORD_HINT },
+        { key: 'name', label: '姓名', required: true },
+        { key: 'room', label: '寝室/值班室', required: true },
+        { key: 'building', label: '楼宇', type: 'select', options: buildingOptions(''), required: true },
+        { key: 'role', label: '角色', type: 'select', options: roleOptions('manager') },
+        { key: 'quota', label: '额度', type: 'number', value: 5 },
+        { key: 'email', label: '邮箱（可选，任意）', placeholder: '可重复' },
+        { key: 'student_id', label: '学号（可选）' },
+        { key: 'phone', label: '电话（可选）' }
+      ],
+      onSubmit: async data => {
+        if (!w.Core.validPassword(data.password)) throw new Error(w.Core.PASSWORD_HINT);
+        await post('/api/v1/admin/users', data);
+        toast('账号已创建'); loadStudents(box);
+      }
+    });
   }
 
   function bindStudents(box) {
     const on = (id, fn) => { const el = box.querySelector('#' + id); if (el) el.onclick = fn; };
     const uq = box.querySelector('#uQ');
     if (uq) uq.onchange = () => { S.q = uq.value.trim(); loadStudents(box); };
+    on('btnCreateUser', () => createUser(box));
     on('btnAddBuilding', async () => {
       const name = box.querySelector('#newBuilding').value.trim();
       const fridge = box.querySelector('#newFridge').value.trim();
@@ -381,25 +444,40 @@
       const a = btn.dataset.act, id = btn.dataset.id;
       try {
         if (a === 'profile') {
-          const name = await modal({ title: '改姓名', content: '姓名', input: true, inputValue: btn.dataset.name });
-          const room = await modal({ title: '改寝室', content: '寝室号', input: true, inputValue: btn.dataset.room });
-          if (name === null || room === null || !name.trim() || !room.trim()) return;
-          await post(`/api/v1/users/${id}/profile`, { name: name.trim(), room: room.trim() });
+          const u = S.users.find(x => x.id == id);
+          const saved = await openFormModal({
+            title: '修改资料',
+            fields: [
+              { key: 'name', label: '姓名', value: u.name, required: true },
+              { key: 'room', label: '寝室号', value: u.room, required: true }
+            ],
+            onSubmit: data => post(`/api/v1/users/${id}/profile`, data)
+          });
+          if (saved === null) return;
         } else if (a === 'building') {
-          const v = await modal({ title: '改楼宇', content: '楼宇名', input: true, inputValue: btn.dataset.building });
-          if (!v) return;
-          await post(`/api/v1/users/${id}/building`, { building: v.trim() });
+          const saved = await openFormModal({
+            title: '修改楼宇',
+            fields: [{ key: 'building', label: '楼宇', type: 'select',
+                       options: buildingOptions(btn.dataset.building), required: true }],
+            onSubmit: data => post(`/api/v1/users/${id}/building`, data)
+          });
+          if (saved === null) return;
         } else if (a === 'role') {
-          const v = await modal({ title: '改角色', content: 'student / manager / admin', input: true, inputValue: btn.dataset.role });
-          if (!v) return;
-          await post(`/api/v1/users/${id}/role`, { role: v.trim() });
+          const saved = await openFormModal({
+            title: '修改角色',
+            fields: [{ key: 'role', label: '角色', type: 'select',
+                       options: roleOptions(btn.dataset.role), required: true }],
+            onSubmit: data => post(`/api/v1/users/${id}/role`, data)
+          });
+          if (saved === null) return;
         } else if (a === 'quota') {
           const v = await modal({ title: '在库额度(1~50)', content: '额度', input: true, inputValue: btn.dataset.quota });
           if (!v) return;
           await post(`/api/v1/users/${id}/quota`, { quota: Number(v) });
         } else if (a === 'web') {
+          const target = S.users.find(x => x.id == id) || {};
           const uname = await modal({ title: '网站账号', content: '登录名（唯一）', input: true,
-                                      inputValue: btn.dataset.name + '-' + (S.users.find(x => x.id == id) || {}).room });
+                                      inputValue: target.student_id || (btn.dataset.name + '-' + (target.room || '')) });
           if (!uname) return;
           const pw = await modal({ title: '初始密码', content: w.Core.PASSWORD_HINT, input: true });
           if (!pw || !w.Core.validPassword(pw)) return toast(w.Core.PASSWORD_HINT);
@@ -407,9 +485,9 @@
         } else if (a === 'editall') {
           return editAllUser(id, box);
         } else if (a === 'mailreset') {
-          if (!await modal({ title: '邮件重置密码', content: `系统将生成随机密码发送到「${btn.dataset.name}」的校园邮箱，你看不到新密码。确定继续？` })) return;
+          if (!await modal({ title: '邮件重置密码', content: `系统将生成随机密码发送到「${btn.dataset.name}」的邮箱，你看不到新密码。确定继续？` })) return;
           const r = await post(`/api/v1/admin/users/${id}/reset-password`, {});
-          await modal({ title: '已发送', content: r.detail || '新密码已发送到学生邮箱', showCancel: false });
+          await modal({ title: '已发送', content: r.detail || '新密码已发送到该账号邮箱', showCancel: false });
           return;
         }
         toast('已保存'); loadStudents(box);
@@ -439,10 +517,10 @@
       S.fridge = fr; S.queue = q.queue || []; S.calls = calls.calls || [];
     } catch (e) { box.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return; }
     box.innerHTML = `
-      <div class="card"><div class="hd"><div class="card-title" style="margin:0">冰箱上锁状态</div>
-        <button class="btn ${S.fridge.locked ? 'btn-success' : 'btn-primary'} btn-sm" id="btnLock">${S.fridge.locked ? '解除上锁' : '设为已满'}</button></div>
-        <div class="muted">${S.fridge.locked ? '已上锁：学生暂停存入' : '正常'} · 排队 ${S.fridge.queue_count || 0} 人 · 未处理呼叫 ${S.fridge.open_calls || 0}</div>
-        ${S.building ? '' : '<div class="muted">上锁/通知需先选具体楼宇</div>'}
+      <div class="card"><div class="hd"><div class="card-title" style="margin:0">冰箱存放服务</div>
+        <button class="btn ${S.fridge.locked ? 'btn-success' : 'btn-primary'} btn-sm" id="btnLock">${S.fridge.locked ? '恢复学生存入' : '暂停学生存入'}</button></div>
+        <div class="muted">${S.fridge.locked ? '已暂停：学生不能存入，宿管代存、取出和继续存放不受影响' : '正常'} · 排队 ${S.fridge.queue_count || 0} 人 · 未处理呼叫 ${S.fridge.open_calls || 0}</div>
+        ${S.building ? '' : '<div class="muted">暂停/通知需先选具体楼宇</div>'}
       </div>
       <div class="card"><div class="hd"><div class="card-title" style="margin:0">排队（${S.queue.length}）</div>
         <button class="btn btn-ghost btn-sm" id="btnNotifyQueue">通知排队学生</button></div>
@@ -460,10 +538,10 @@
     on('btnLock', async () => {
       if (!S.building) return toast('请先选择具体楼宇');
       const locked = !S.fridge.locked;
-      if (!await modal({ title: locked ? '设为冰箱已满' : '解除上锁',
-        content: locked ? '学生将不能存入（只能排队登记），取出不受影响。' : '学生可继续存入，并自动提醒排队学生。' })) return;
+      if (!await modal({ title: locked ? '暂停学生存入' : '恢复学生存入',
+        content: locked ? '学生将不能存入（只能排队登记）；宿管代存、取出和继续存放不受影响。' : '学生可继续存入，并自动提醒排队学生。' })) return;
       try { const d = await post('/api/v1/fridge/lock', { locked, fridge_id: currentFridge() });
-            toast(locked ? '已上锁' : `已解除，提醒 ${d.notified || 0} 人`); loadQueue(box); }
+            toast(locked ? '已暂停学生存入' : `已恢复，提醒 ${d.notified || 0} 人`); loadQueue(box); }
       catch (e) { toast('失败：' + e.message); }
     });
     on('btnNotifyQueue', async () => {

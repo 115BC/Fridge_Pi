@@ -1,4 +1,4 @@
-/* 注册页：姓名/寝室/校园邮箱(学号)/验证码/密码 */
+/* 注册页：姓名/学号/寝室/邮箱/验证码/密码 */
 (function (w) {
   'use strict';
   const { post, toast, esc } = w.Core;
@@ -6,11 +6,12 @@
   function render(app) {
     app.innerHTML = `<div class="login-wrap"><div class="login-card">
       <div class="login-logo">❄</div><h1>注册账号</h1>
-      <p class="muted">校园邮箱验证码注册 · 学号即登录名</p>
+      <p class="muted">任意邮箱验证码注册 · 学号登录</p>
       <form id="regForm">
         <label>姓名</label><input id="rName" required placeholder="真实姓名">
+        <label>学号</label><input id="rSid" required pattern="[0-9A-Za-z_-]{4,32}" placeholder="如 202410001000">
         <label>寝室号</label><input id="rRoom" required placeholder="如 2-201">
-        <label>校园邮箱</label><input id="rEmail" required placeholder="学号@mail.bnu.edu.cn">
+        <label>邮箱</label><input id="rEmail" type="email" required placeholder="任意邮箱，如 you@example.com">
         <label>邮箱验证码</label>
         <div style="display:flex;gap:8px">
           <input id="rCode" required placeholder="6位验证码" style="flex:1">
@@ -20,7 +21,7 @@
         <button class="btn btn-primary btn-block" type="submit">注 册</button>
         <button type="button" class="btn btn-ghost btn-block" id="rBack" style="margin-top:8px">返回登录</button>
       </form>
-      <div class="login-tip">仅支持 @mail.bnu.edu.cn 校园邮箱，前缀必须为纯数字学号</div>
+      <div class="login-tip">任意邮箱均可接收验证码；登录使用学号，姓名会显示在管理页面</div>
     </div></div>`;
 
     const $ = id => document.getElementById(id);
@@ -29,7 +30,7 @@
     let cooldown = 0;
     $('rSend').onclick = async () => {
       const email = $('rEmail').value.trim();
-      if (!email) return toast('请先填校园邮箱');
+      if (!email) return toast('请先填邮箱');
       if (cooldown > 0) return;
       try {
         await post('/api/v1/email/send-code', { email, purpose: 'register' }, false);
@@ -50,7 +51,8 @@
       try {
         if (!w.Core.validPassword($('rPw').value)) throw new Error(w.Core.PASSWORD_HINT);
         const r = await post('/api/v1/web/register', {
-          name: $('rName').value.trim(), room: $('rRoom').value.trim(),
+          name: $('rName').value.trim(), student_id: $('rSid').value.trim(),
+          room: $('rRoom').value.trim(),
           email: $('rEmail').value.trim(), code: $('rCode').value.trim(),
           password: $('rPw').value
         }, false);
