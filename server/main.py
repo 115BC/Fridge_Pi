@@ -2,6 +2,7 @@ import asyncio
 import os
 import re
 import secrets
+import smtplib
 import string
 import time
 import uuid
@@ -17,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.requests import Request
 from fastapi.responses import Response
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")  # 抑制低光QR误检刷屏
 import cv2  # noqa: E402
@@ -151,8 +153,10 @@ def _managers_for_fridge(fridge_id: str) -> list[dict]:
 
 
 def _reminded(user_id: int, channel: str, detail_prefix: str) -> bool:
+    # 只有真正送达才算已提醒：缺邮箱/未验证/发送失败的下次还会重试
     r = db.conn().execute(
-        "SELECT id FROM reminders WHERE user_id=? AND channel=? AND detail LIKE ? LIMIT 1",
+        "SELECT id FROM reminders WHERE user_id=? AND channel=? AND status='sent' "
+        "AND detail LIKE ? LIMIT 1",
         (user_id, channel, detail_prefix + "%")).fetchone()
     return bool(r)
 
@@ -161,6 +165,32 @@ def _log_reminder(item_id, user_id, channel: str, ok: bool, msg: str):
     db.conn().execute(
         "INSERT INTO reminders(item_id,user_id,channel,status,detail) VALUES(?,?,?,?,?)",
         (item_id, user_id, channel, "sent" if ok else "skipped", msg))
+
+
+# ---------- 通知只走邮件 ----------
+def _user_email(u: dict) -> tuple[str, str]:
+    """取可发信邮箱；缺失或未验证返回空串和跳过原因。"""
+    email = (u.get("email") or "").strip()
+    if not email:
+        return "", "未绑定邮箱"
+    if not u.get("email_verified"):
+        return "", "邮箱未验证"
+    return email, ""
+
+
+def _send_mail(to: str, subject: str, body: str) -> tuple[bool, str]:
+    try:
+        emailer.send_mail(to, subject, body)
+    except Exception as e:
+        return False, f"邮件发送失败: {e}"
+    return True, f"邮件已发送 {to}"
+
+
+async def _mail_user(u: dict, subject: str, body: str) -> tuple[bool, str]:
+    to, why = _user_email(u)
+    if not to:
+        return False, f"{why}，跳过邮件"
+    return await run_in_threadpool(_send_mail, to, subject, body)
 
 
 async def auto_remind_loop():
@@ -183,8 +213,9 @@ async def auto_remind_loop():
 async def run_batch_reminders() -> int:
     """批次提醒：存放至次日起算第 7 天提醒学生+宿管，第 8 天催宿管清理并升级。"""
     today = date.today()
-    items = rows("SELECT i.*, u.openid AS owner_openid FROM items i "
-                 "JOIN users u ON u.id=i.user_id "
+    items = rows("SELECT i.*, u.openid AS owner_openid, u.email AS owner_email, "
+                 "u.email_verified AS owner_email_verified, u.name AS owner_name "
+                 "FROM items i JOIN users u ON u.id=i.user_id "
                  "WHERE i.status IN ('active','pending_claim')")
     sent = 0
     mgr_todo: dict[str, list[dict]] = {}
@@ -198,8 +229,12 @@ async def run_batch_reminders() -> int:
             continue
         tag = f"{it.get('batch_no') or '?'}|{it['expire_at']}|{it['code']}"
         if not _reminded(it["user_id"], "batch7", tag):
-            ok, msg = await wx.send_batch(it["owner_openid"], it["name"],
-                                          it["expire_at"], overdue)
+            owner = {"email": it.get("owner_email"),
+                     "email_verified": it.get("owner_email_verified")}
+            body = (f"{it.get('owner_name') or '同学'}，你的物品「{it['name']}」"
+                    f"（编码 {it['code']}）存放至 {it['expire_at']}，已超期 {overdue} 天，"
+                    f"请尽快到冰箱取出。\n超期未取将由宿管清理并另行通知。")
+            ok, msg = await _mail_user(owner, f"寝室冰箱 - 「{it['name']}」已过存放期", body)
             _log_reminder(it["id"], it["user_id"], "batch7", ok, f"{tag} {msg}")
             sent += 1
         if overdue >= 2:
@@ -213,12 +248,16 @@ async def run_batch_reminders() -> int:
         for bno, group in by_batch.items():
             cycle = min(g["expire_at"] for g in group)
             tag = f"batch{bno}|{cycle}|{fridge}"
+            listing = "\n".join(
+                f"- {g['name']}（编码 {g['code']}）存放至 {g['expire_at']}" for g in group)
             for m in _managers_for_fridge(fridge):
                 if _reminded(m["id"], "batch8", tag):
                     continue
-                ok, msg = await wx.send_batch_mgr(
-                    m["openid"], f"编号{bno}待清理", today.isoformat(), len(group),
-                    "存放超期未取，请前往清理")
+                body = (f"{m.get('name') or '宿管'}，以下 {len(group)} 件物品存放超期未取，"
+                        f"请前往清理：\n{listing}\n"
+                        f"清理后请在管理页对每个物品点「依规清理」，系统会邮件通知学生。")
+                ok, msg = await _mail_user(
+                    m, f"寝室冰箱 - 编号{bno} 待清理（{len(group)} 件）", body)
                 _log_reminder(None, m["id"], "batch8", ok, f"{tag} {msg}")
                 sent += 1
     if sent:
@@ -288,6 +327,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"],
                    allow_methods=["*"], allow_headers=["*"])
 
 me_dep = auth.user
+optional_user = auth.optional_user
 manager_dep = auth.require_role("manager", "admin")   # 物品域：宿管+超管
 admin_dep = auth.require_role("admin")                # 用户/日志/角色：仅超管
 
@@ -379,7 +419,7 @@ async def login(req: LoginReq):
     row = c.execute("SELECT * FROM users WHERE openid=?", (openid,)).fetchone()
     if building and not c.execute("SELECT name FROM buildings WHERE name=?", (building,)).fetchone():
         raise HTTPException(400, "楼宇不存在，请重新选择")
-    # 楼宇首次补选可由学生自己完成（历史账号）；改楼只能超管操作（/users/{id}/building）
+    # 楼宇首次补选可由学生自己完成（历史账号）；改楼由宿管/超管操作（/users/{id}/building）
     bound = bool(row and row["name"] and row["room"] and row["building"])
     if not bound and not (name and room and building):
         raise HTTPException(400, "NEED_BIND:请填写姓名、房间号并选择楼宇")
@@ -579,7 +619,7 @@ class SendCodeReq(BaseModel):
 
 
 @app.post("/api/v1/email/send-code")
-def send_email_code(req: SendCodeReq):
+def send_email_code(req: SendCodeReq, user: Optional[dict] = Depends(optional_user)):
     """发送邮箱验证码（任意域名）。错误提示统一，避免枚举账号。"""
     if req.purpose not in ("register", "bind", "reset"):
         raise HTTPException(400, "验证码用途非法")
@@ -594,7 +634,7 @@ def send_email_code(req: SendCodeReq):
     exists = c.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()
     if req.purpose == "register" and exists:
         raise HTTPException(400, "该邮箱已注册")
-    if req.purpose == "bind" and exists:
+    if req.purpose == "bind" and exists and (not user or exists["id"] != user["id"]):
         raise HTTPException(400, "该邮箱已被绑定")
     if req.purpose == "reset":
         count = c.execute("SELECT COUNT(*) FROM users WHERE email=?", (email,)).fetchone()[0]
@@ -602,7 +642,10 @@ def send_email_code(req: SendCodeReq):
             raise HTTPException(400, "该邮箱未绑定账号")
         if count > 1:
             raise HTTPException(400, "该邮箱绑定多个账号，无法通过邮箱找回，请联系超管")
-    emailer.send_code(email, req.purpose)
+    try:
+        emailer.send_code(email, req.purpose)
+    except smtplib.SMTPException:
+        raise HTTPException(502, "邮件发送失败，请稍后再试或联系管理员")
     return {"ok": True, "email": email}
 
 
@@ -610,6 +653,7 @@ class RegisterReq(BaseModel):
     name: str
     student_id: str
     room: str
+    building: str = ""
     email: str
     code: str
     password: str
@@ -618,12 +662,15 @@ class RegisterReq(BaseModel):
 @app.post("/api/v1/web/register")
 def web_register(req: RegisterReq):
     """邮箱验证码注册：任意邮箱可注册；学号用于登录，姓名作为网站显示名。"""
-    name, room = req.name.strip(), req.room.strip()
+    name, room, building = req.name.strip(), req.room.strip(), req.building.strip()
     sid = req.student_id.strip()
-    if not name or not room or not sid:
-        raise HTTPException(400, "姓名、学号和寝室号不能为空")
+    if not name or not room or not sid or not building:
+        raise HTTPException(400, "姓名、学号、寝室号和楼宇不能为空")
     if not re.fullmatch(r"[0-9A-Za-z_-]{4,32}", sid):
         raise HTTPException(400, "学号格式不正确（4~32位数字或字母）")
+    if not db.conn().execute("SELECT name FROM buildings WHERE name=?",
+                             (building,)).fetchone():
+        raise HTTPException(400, "楼宇不存在，请刷新后重选")
     if msg := validate_password(req.password):
         raise HTTPException(400, msg)
     try:
@@ -642,15 +689,15 @@ def web_register(req: RegisterReq):
     if c.execute("SELECT id FROM users WHERE openid=?", (openid,)).fetchone():
         openid = f"web-{sid}-{uuid.uuid4().hex[:6]}"
     cur = c.execute(
-        "INSERT INTO users(openid,name,room,role,web_username,password_hash,"
+        "INSERT INTO users(openid,name,room,building,role,web_username,password_hash,"
         "email,student_id,email_verified,must_change_password) "
-        "VALUES(?,?,?,'student',?,?,?,?,1,0)",
-        (openid, name, room, name, hash_password(req.password), email, sid))
+        "VALUES(?,?,?,?,'student',?,?,?,?,1,0)",
+        (openid, name, room, building, name, hash_password(req.password), email, sid))
     user = public_user(dict(c.execute("SELECT * FROM users WHERE id=?",
                                       (cur.lastrowid,)).fetchone()))
     token = make_jwt(openid, "student", CFG["security"]["jwt_secret"],
                      CFG["security"]["jwt_expire_hours"])
-    db.log_event("web_register", openid, f"{name} {room} 学号{sid}")
+    db.log_event("web_register", openid, f"{name} {room} 楼宇{building} 学号{sid}")
     return {"token": token, "role": "student", "user": user,
             "must_change_password": False}
 
@@ -853,6 +900,26 @@ def _building_fridge(user: dict, fallback: str) -> str:
     return fallback
 
 
+def _fridge_building(fridge_id: str) -> str:
+    row = db.conn().execute("SELECT name FROM buildings WHERE fridge_id=?",
+                            (fridge_id,)).fetchone()
+    return row["name"] if row else ""
+
+
+def _fix_building_by_fridge(user: dict, fridge_id: str) -> None:
+    """学生实际登记时以其冰箱所在楼宇为准修正档案楼宇：
+    注册页选的楼宇只是初始值，登记会覆盖；宿管仍可「改楼」兜底。"""
+    if user.get("role") != "student":
+        return
+    b = _fridge_building(fridge_id)
+    if not b or b == (user.get("building") or ""):
+        return
+    db.conn().execute("UPDATE users SET building=? WHERE id=?", (b, user["id"]))
+    db.log_event("building_corrected", user["openid"],
+                 f"{user.get('building') or '未分楼'} -> {b}（登记冰箱 {fridge_id}）")
+    user["building"] = b
+
+
 @app.post("/api/v1/items")
 async def create_item(req: ItemReq, user: dict = Depends(me_dep)):
     fridge_id = _building_fridge(user, req.fridge_id)
@@ -991,21 +1058,28 @@ async def do_remind(item_ids: list[int] | None = None, colors_want: list[str] | 
                   [building]) if building else ("", [])
     if item_ids:
         ph = ",".join("?" * len(item_ids))
-        sel = rows(f"SELECT i.*, u.openid AS owner_openid, u.name AS owner_name "
+        sel = rows(f"SELECT i.*, u.openid AS owner_openid, u.name AS owner_name, "
+                   f"u.email AS owner_email, u.email_verified AS owner_email_verified "
                    f"FROM items i JOIN users u ON u.id=i.user_id "
                    f"WHERE i.id IN ({ph}) AND i.status='active'{fridge_sql[0]}",
                    (*item_ids, *fridge_sql[1]))
     else:
         want = set(colors_want) or {"red", "yellow"}
-        sel = rows("SELECT i.*, u.openid AS owner_openid, u.name AS owner_name "
+        sel = rows("SELECT i.*, u.openid AS owner_openid, u.name AS owner_name, "
+                   "u.email AS owner_email, u.email_verified AS owner_email_verified "
                    "FROM items i JOIN users u ON u.id=i.user_id "
                    f"WHERE i.status='active'{fridge_sql[0]}", fridge_sql[1])
         sel = [it for it in sel if colors.color_of(it["expire_at"], WARN_DAYS) in want]
     results = []
     for it in sel:
         color = colors.color_of(it["expire_at"], WARN_DAYS)
-        ok, msg = await wx.send_remind(it["owner_openid"], it["name"],
-                                       it["expire_at"], colors.label(color))
+        label = colors.label(color)
+        owner = {"email": it.get("owner_email"),
+                 "email_verified": it.get("owner_email_verified")}
+        body = (f"{it.get('owner_name') or '同学'}，你的物品「{it['name']}」"
+                f"（编码 {it['code']}）存放至 {it['expire_at']}，{label}，"
+                f"请及时到冰箱取出。\n超期未取将由宿管清理并邮件通知你。")
+        ok, msg = await _mail_user(owner, f"寝室冰箱 - 「{it['name']}」{label}", body)
         c.execute("INSERT INTO reminders(item_id,user_id,actor_id,channel,status,detail) "
                   "VALUES(?,?,?,?,?,?)",
                   (it["id"], it["user_id"], actor_id, channel,
@@ -1029,6 +1103,28 @@ async def send_reminders(req: RemindReq, actor: dict = Depends(manager_dep)):
     return d
 
 
+@app.get("/api/v1/email-readiness")
+def email_readiness(building: str = "", _: dict = Depends(manager_dep)):
+    """通知只走邮件：列出缺邮箱/未验证的账号，宿管页据此提示学生补齐。"""
+    no_mail = "(email IS NULL OR email='' OR email_verified=0 OR email_verified IS NULL)"
+    # 排除系统占位账号「未认领」：它挂的是宿管代登记的无主物品，不是真人
+    sql = ("SELECT id,name,room,building,student_id,email FROM users "
+           f"WHERE role='student' AND openid<>? AND {no_mail}")
+    args: list = [UNCLAIMED_OPENID]
+    if building.strip():
+        sql += " AND building=?"
+        args.append(building.strip())
+    missing = [{"id": u["id"], "name": u["name"], "room": u["room"],
+                "building": u.get("building") or "", "student_id": u.get("student_id") or "",
+                "reason": "未验证" if (u.get("email") or "").strip() else "未绑定"}
+               for u in rows(sql, args)]
+    mgr_missing = [{"id": u["id"], "name": u["name"],
+                    "reason": "未验证" if (u.get("email") or "").strip() else "未绑定"}
+                   for u in rows("SELECT id,name,email FROM users "
+                                 f"WHERE role IN ('manager','admin') AND {no_mail}")]
+    return {"missing": missing, "count": len(missing), "managers_missing": mgr_missing}
+
+
 # ---------- 物品操作：本人（标记取出/改到期日）+ 宿管（待认领流转/清理留痕）----------
 class ItemActionReq(BaseModel):
     action: str                        # taken | rename | expire | pending_claim | removed | restore
@@ -1038,7 +1134,7 @@ class ItemActionReq(BaseModel):
 
 
 @app.post("/api/v1/items/{item_id}/action")
-def item_action(item_id: int, req: ItemActionReq, user: dict = Depends(me_dep)):
+async def item_action(item_id: int, req: ItemActionReq, user: dict = Depends(me_dep)):
     c = db.conn()
     row = c.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
     if not row:
@@ -1085,11 +1181,22 @@ def item_action(item_id: int, req: ItemActionReq, user: dict = Depends(me_dep)):
     target = {"pending_claim": "pending_claim", "removed": "removed", "restore": "active"}
     if req.action not in target:
         raise HTTPException(400, "非法操作")
+    old_status = row["status"]
     c.execute("UPDATE items SET status=? WHERE id=?", (target[req.action], item_id))
     c.execute("UPDATE items SET escalated=0 WHERE id=?", (item_id,))
     db.log_event(f"item_{req.action}", user["openid"],
                  f"{row['code']} {row['name']} photo={req.photo} note={req.note}")
-    return {"ok": True, "status": target[req.action]}
+    resp = {"ok": True, "status": target[req.action]}
+    if req.action == "removed" and old_status != "removed":
+        # 依规清理后自动邮件通知主人；无主物品没有收件人，不发也不报错
+        fresh = c.execute(
+            "SELECT i.*, u.name AS owner_name, u.email AS owner_email, "
+            "u.email_verified AS owner_email_verified FROM items i "
+            "JOIN users u ON u.id=i.user_id WHERE i.id=?", (item_id,)).fetchone()
+        if fresh["user_id"] != ensure_unclaimed_user()["id"]:
+            ok, msg = await _mail_cleaned(fresh)
+            resp["mail"] = {"sent": ok, "msg": msg}
+    return resp
 
 
 # ---------- 宿管：容量与体积修正 ----------
@@ -1291,8 +1398,9 @@ class UserBuildingReq(BaseModel):
 
 @app.post("/api/v1/users/{user_id}/building")
 def set_user_building(user_id: int, req: UserBuildingReq,
-                      admin: dict = Depends(admin_dep)):
-    """学生注册选错楼的唯一更正通道（联系超管操作）。只改归属，已在库物品留在原冰箱。"""
+                      mgr: dict = Depends(manager_dep)):
+    """楼宇更正通道（宿管/超管）：登记会自动按冰箱所属楼修正，仍有错时人工兜底。
+    只改归属，已在库物品留在原冰箱。"""
     building = req.building.strip()
     if not db.conn().execute("SELECT name FROM buildings WHERE name=?", (building,)).fetchone():
         raise HTTPException(400, "楼宇不存在")
@@ -1300,7 +1408,7 @@ def set_user_building(user_id: int, req: UserBuildingReq,
     if not row:
         raise HTTPException(404, "用户不存在")
     db.conn().execute("UPDATE users SET building=? WHERE id=?", (building, user_id))
-    db.log_event("user_building_change", admin["openid"],
+    db.log_event("user_building_change", mgr["openid"],
                  f"user#{user_id} {row['name']} {row['building'] or '(未分楼)'} -> {building}")
     return {"ok": True}
 
@@ -1347,6 +1455,7 @@ class AdminEditUserReq(BaseModel):
     student_id: Optional[str] = None
     web_username: Optional[str] = None
     phone: Optional[str] = None
+    email_verified: Optional[int] = None
 
 
 @app.post("/api/v1/admin/users/{user_id}/edit")
@@ -1361,7 +1470,7 @@ def admin_edit_user(user_id: int, req: AdminEditUserReq,
     if not data:
         raise HTTPException(400, "没有要修改的字段")
     allowed = {"name", "room", "building", "role", "quota", "email",
-               "student_id", "web_username", "phone"}
+               "student_id", "web_username", "phone", "email_verified"}
     data = {k: v for k, v in data.items() if k in allowed}
     if "role" in data and data["role"] not in ("student", "manager", "admin"):
         raise HTTPException(400, "非法角色")
@@ -1378,7 +1487,12 @@ def admin_edit_user(user_id: int, req: AdminEditUserReq,
         except ValueError as e:
             raise HTTPException(400, str(e))
         if data["email"] != (row["email"] or ""):
-            data["email_verified"] = 0
+            data["email_verified"] = 0     # 换邮箱必须重新验证，同批传入的标记也作废
+    if "email_verified" in data:
+        if data["email_verified"] not in (0, 1):
+            raise HTTPException(400, "邮箱验证标记非法")
+        if data["email_verified"] and not (data.get("email", row["email"]) or "").strip():
+            raise HTTPException(400, "账号没有邮箱，无法标记已验证")
     for field in ("student_id", "web_username"):
         if field in data:
             data[field] = (data[field] or "").strip() or None
@@ -1586,6 +1700,9 @@ async def kiosk_create_item(req: KioskItemReq, _: None = Depends(_pi_auth)):
         raise HTTPException(400, "请先在屏幕上扫码登录后再登记")
     role_row = db.conn().execute("SELECT role FROM users WHERE id=?", (user["id"],)).fetchone()
     role = role_row["role"] if role_row else "student"
+    user["role"] = role
+    if role == "student":
+        _fix_building_by_fridge(user, req.fridge_id)
     fridge_id = _building_fridge(user, req.fridge_id) if role == "student" else req.fridge_id
     if role == "student" and fridge_locked(fridge_id):
         raise HTTPException(403, "本楼冰箱已暂停学生存入，请点「登记排队」")
@@ -1759,7 +1876,8 @@ def _queue_position(fridge_id: str, qid: int) -> int:
 
 async def notify_queue(fridge_id: str, actor: str = "system", renotify: bool = False) -> int:
     """通知排队学生冰箱已空出；手动补发时对已通知的做 1 小时冷却。"""
-    qs = rows("SELECT q.*, u.openid FROM queue q JOIN users u ON u.id=q.user_id "
+    qs = rows("SELECT q.*, u.email, u.email_verified, u.name AS owner_name "
+              "FROM queue q JOIN users u ON u.id=q.user_id "
               "WHERE q.fridge_id=? AND q.status IN ('waiting','notified') ORDER BY q.id",
               (fridge_id,))
     now = datetime.now()
@@ -1775,8 +1893,9 @@ async def notify_queue(fridge_id: str, actor: str = "system", renotify: bool = F
             if last and now - last < timedelta(hours=1):
                 continue
         pos = _queue_position(fridge_id, q["id"])
-        ok, msg = await wx.send_queue(q["openid"], q["item_name"],
-                                      date.today().isoformat(), pos)
+        body = (f"{q.get('owner_name') or '同学'}，你排队的冰箱已空出，当前第 {pos} 位。\n"
+                f"登记的物品「{q['item_name']}」请尽快到冰箱触控屏取号完成存入。")
+        ok, msg = await _mail_user(q, "寝室冰箱 - 冰箱已空出，请尽快存入", body)
         _log_reminder(None, q["user_id"], "queue", ok, f"queue#{q['id']} pos={pos} {msg}")
         db.conn().execute(
             "UPDATE queue SET status='notified', notified_at=datetime('now','localtime') "
@@ -2062,22 +2181,34 @@ def set_keep_until(item_id: int, req: KeepUntilReq, admin: dict = Depends(admin_
     return {"ok": True, "keep_until": keep}
 
 
+async def _mail_cleaned(row) -> tuple[bool, str]:
+    """给物品主人发「已被清理」邮件。无主物品不改状态，只返回原因。"""
+    if row["user_id"] == ensure_unclaimed_user()["id"]:
+        return False, "无主物品，没有可提醒的学生"
+    body = (f"{row['owner_name'] or '同学'}，你的物品「{row['name']}」"
+            f"（编码 {row['code']}）已于 {date.today().isoformat()} 被宿管清理。\n"
+            f"如有疑问请到宿管处确认。")
+    ok, msg = await _mail_user(
+        {"email": row["owner_email"], "email_verified": row["owner_email_verified"]},
+        f"寝室冰箱 - 「{row['name']}」已被清理", body)
+    _log_reminder(row["id"], row["user_id"], "cleaned", ok, msg)
+    return ok, msg
+
+
 @app.post("/api/v1/items/{item_id}/notify-cleaned")
 async def notify_cleaned(item_id: int, user: dict = Depends(manager_dep)):
     """宿管清理后的通知：告诉学生物品已被清理，请到宿管处确认。"""
     row = db.conn().execute(
-        "SELECT i.*, u.openid AS owner_openid FROM items i "
-        "JOIN users u ON u.id=i.user_id WHERE i.id=?", (item_id,)).fetchone()
+        "SELECT i.*, u.openid AS owner_openid, u.name AS owner_name, "
+        "u.email AS owner_email, u.email_verified AS owner_email_verified "
+        "FROM items i JOIN users u ON u.id=i.user_id WHERE i.id=?", (item_id,)).fetchone()
     if not row:
         raise HTTPException(404, "物品不存在")
-    un = ensure_unclaimed_user()
-    if row["user_id"] == un["id"]:
+    if row["user_id"] == ensure_unclaimed_user()["id"]:
         raise HTTPException(400, "无主物品，没有可提醒的学生")
     if row["status"] not in ("removed", "taken_out"):
         raise HTTPException(400, "请先完成清理留痕，再提醒学生")
-    ok, msg = await wx.send_cleaned(row["owner_openid"], row["name"],
-                                    date.today().isoformat())
-    _log_reminder(item_id, row["user_id"], "cleaned", ok, msg)
+    ok, msg = await _mail_cleaned(row)
     db.log_event("cleaned_notify", user["openid"], f"{row['code']} {row['name']}")
     return {"ok": ok, "msg": msg}
 

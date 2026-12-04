@@ -16,6 +16,7 @@ import yaml
 from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from lock import ElectromagneticLock
 from camera import Camera
@@ -62,9 +63,24 @@ def sign(code: str, ts: int) -> str:
     return hmac.new(secret, f"{code}|{ts}".encode(), hashlib.sha256).hexdigest()
 
 
+# NAS 时间 - 本机时间。Pi 没有 RTC，开机初期 fake-hwclock 落后十几小时，
+# 拿本机时间去比后端签发的 ts 会把正常令牌判成过期，所以用响应 Date 头校准。
+CLOCK = {"offset": 0.0}
+
+
+def _note_server_time(r) -> None:
+    from email.utils import parsedate_to_datetime
+    try:
+        h = r.headers.get("date")
+        if h:
+            CLOCK["offset"] = parsedate_to_datetime(h).timestamp() - time.time()
+    except Exception:
+        pass
+
+
 def verify_token(code: str, ts: int, token: str) -> None:
     max_age = CFG["security"]["max_token_age_seconds"]
-    if abs(time.time() - ts) > max_age:
+    if abs(time.time() + CLOCK["offset"] - ts) > max_age:
         raise HTTPException(400, "令牌已过期，请重新在小程序登记")
     if not hmac.compare_digest(sign(code, ts), token):
         raise HTTPException(400, "令牌校验失败")
@@ -168,9 +184,10 @@ async def sync_offline_items(client: httpx.AsyncClient, base: str, headers: dict
     pend = [i for i in items if not i.get("synced") and i.get("confirmed", True)]
     if not pend:
         return
-    payload = {"items": [{k: i.get(k) for k in
-                          ("code", "name", "category", "keep_until", "expire_at",
-                           "quantity", "fridge_id", "stored_at", "batch_no")}
+    keys = ("code", "name", "category", "keep_until", "expire_at",
+            "quantity", "fridge_id", "stored_at", "batch_no")
+    # 离线记录没有 expire_at 键：不能带 None 过去，后端字段是 str 会 422
+    payload = {"items": [{k: i.get(k) for k in keys if i.get(k) is not None}
                          for i in pend]}
     r = await client.post(f"{base}/api/v1/pi/offline-items", json=payload, headers=headers)
     if r.status_code != 200:
@@ -271,6 +288,7 @@ async def poll_backend():
             try:
                 r = await client.get(f"{base}/api/v1/pi/pending-unlocks",
                                      params={"fridge_id": fridge_id}, headers=headers)
+                _note_server_time(r)
                 for cmd in r.json().get("commands", []):
                     try:
                         await do_unlock(cmd["code"], cmd["ts"], cmd["token"])
@@ -466,15 +484,18 @@ def decode_qr_codes(image_path: Path) -> list[str]:
 @app.post("/api/capture")
 async def capture_and_recognize():
     """拍照 -> 标签二维码解码 + 本地分类建议，返回给触控屏确认页。"""
-    photo = camera.capture()
+    photo = await run_in_threadpool(camera.capture)
     return await recognize(photo, "capture")
 
 
 async def recognize(photo: Path, event: str):
+    # zxing 多变体解码 + ONNX 分类在 Pi3 上要几秒，放线程池，别卡死事件循环（预览流会一起停）
+    qr_codes, guess = await run_in_threadpool(
+        lambda: (decode_qr_codes(photo), classifier.classify(photo)))
     result = {
         "photo": photo.name,
-        "qr_codes": decode_qr_codes(photo),
-        "guess": classifier.classify(photo),
+        "qr_codes": qr_codes,
+        "guess": guess,
         "categories": CATEGORIES,
     }
     log_event(event, ",".join(result["qr_codes"]),
@@ -517,12 +538,18 @@ async def _preview_reader():
 async def _usb_preview_reader():
     """USB 摄像头：cv2 读帧（阻塞部分丢线程池），编码 JPEG 后广播。"""
     loop = asyncio.get_running_loop()
+    fails = 0
     try:
-        while True:
+        while preview_active:
             frame = await loop.run_in_executor(None, camera.read_jpeg)
             if frame is None:
+                fails += 1
+                if fails >= 20:   # 约 1 秒没帧：静拍路径可能把设备句柄关掉，自动重开
+                    fails = 0
+                    await loop.run_in_executor(None, camera.open_stream)
                 await asyncio.sleep(0.05)
                 continue
+            fails = 0
             for q in list(preview_subscribers):
                 if q.qsize() < 2:
                     q.put_nowait(frame)
@@ -548,9 +575,9 @@ async def stop_preview():
         else:
             preview_proc.kill()
     preview_proc = None
-    if preview_active:
-        preview_active = False
-        await asyncio.get_running_loop().run_in_executor(None, camera.close_stream)
+    preview_active = False
+    # 静拍 /api/capture 也会占用同一个 V4L2 句柄，识别到二维码后要无条件释放，开锁瞬间不再吃 USB 供电
+    await asyncio.get_running_loop().run_in_executor(None, camera.close_stream)
     preview_subscribers.clear()
 
 
@@ -711,7 +738,8 @@ async def offline_item(req: OfflineItemReq):
     keep = keep_until(today)
     bno = batch_no(today)
     try:
-        out = printer.print_label(code, name, batch_no=str(bno), keep_until=keep)
+        out = await run_in_threadpool(printer.print_label, code, name,
+                                      batch_no=str(bno), keep_until=keep)
         print_status = "printed" if not printer.mock else "rendered_only"
         log_event("print_label", code, out.name)
     except Exception as e:
@@ -829,11 +857,12 @@ async def register_item(req: RegisterItemReq):
     if d.get("print") not in ("queued", "printed") and d.get("code"):
         # 后端在云端够不到派本机 /api/print -> 派自己把标签打出来
         try:
-            out = printer.print_label(d["code"], req.name,
-                                      owner_name=d.get("owner_name", ""),
-                                      room=d.get("room", ""),
-                                      batch_no=str(d.get("batch_no") or ""),
-                                      keep_until=d.get("keep_until", ""))
+            out = await run_in_threadpool(
+                printer.print_label, d["code"], req.name,
+                owner_name=d.get("owner_name", ""),
+                room=d.get("room", ""),
+                batch_no=str(d.get("batch_no") or ""),
+                keep_until=d.get("keep_until", ""))
             log_event("print_label", d["code"], out.name)
             d["print"] = "printed" if (printer.dev or printer.cups) else "rendered_only"
         except Exception as e:

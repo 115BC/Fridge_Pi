@@ -1,7 +1,7 @@
-/* 注册页：姓名/学号/寝室/邮箱/验证码/密码 */
+/* 注册页：姓名/学号/寝室/楼宇/邮箱/验证码/密码 */
 (function (w) {
   'use strict';
-  const { post, toast, esc } = w.Core;
+  const { post, get, toast, modal, esc } = w.Core;
 
   function render(app) {
     app.innerHTML = `<div class="login-wrap"><div class="login-card">
@@ -10,7 +10,8 @@
       <form id="regForm">
         <label>姓名</label><input id="rName" required placeholder="真实姓名">
         <label>学号</label><input id="rSid" required pattern="[0-9A-Za-z_-]{4,32}" placeholder="如 202410001000">
-        <label>寝室号</label><input id="rRoom" required placeholder="如 2-201">
+        <label>寝室号</label><input id="rRoom" required placeholder="如 201">
+        <label>楼宇</label><select id="rBuilding" required><option value="">加载中…</option></select>
         <label>邮箱</label><input id="rEmail" type="email" required placeholder="任意邮箱，如 you@example.com">
         <label>邮箱验证码</label>
         <div style="display:flex;gap:8px">
@@ -27,21 +28,38 @@
     const $ = id => document.getElementById(id);
     $('rBack').onclick = () => w.App.goLogin();
 
-    let cooldown = 0;
+    const buildingSel = $('rBuilding');
+    get('/api/v1/buildings', false).then(d => {
+      const list = (d.buildings || []).map(b => b.name).filter(Boolean);
+      buildingSel.innerHTML = list.length
+        ? '<option value="">请选择楼宇</option>' +
+          list.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('')
+        : '<option value="">暂无楼宇，请联系宿管添加</option>';
+    }).catch(() => { buildingSel.innerHTML = '<option value="">楼宇加载失败，请刷新</option>'; });
+
+    let sendBusy = false;
     $('rSend').onclick = async () => {
       const email = $('rEmail').value.trim();
       if (!email) return toast('请先填邮箱');
-      if (cooldown > 0) return;
+      if (sendBusy) return;
+      if (!await modal({ title: '确认发送', content: `将发送验证码到 ${email}，请确认邮箱无误。` })) return;
+      sendBusy = true;
+      const btn = $('rSend');
+      btn.disabled = true;
       try {
         await post('/api/v1/email/send-code', { email, purpose: 'register' }, false);
         toast('验证码已发送，请查收邮件');
-        cooldown = 60;
-        const btn = $('rSend');
+        let cooldown = 60;
+        btn.textContent = cooldown + '秒后重发';
         const timer = setInterval(() => {
-          btn.textContent = cooldown + '秒后重发'; btn.disabled = true;
-          if (--cooldown <= 0) { clearInterval(timer); btn.textContent = '发送验证码'; btn.disabled = false; }
+          if (--cooldown <= 0) {
+            clearInterval(timer); btn.textContent = '发送验证码';
+            btn.disabled = false; sendBusy = false;
+          } else btn.textContent = cooldown + '秒后重发';
         }, 1000);
-      } catch (e) { toast(e.message); }
+      } catch (e) {
+        toast(e.message); btn.disabled = false; sendBusy = false;
+      }
     };
 
     $('regForm').onsubmit = async e => {
@@ -50,9 +68,10 @@
       btn.disabled = true; btn.textContent = '注册中…';
       try {
         if (!w.Core.validPassword($('rPw').value)) throw new Error(w.Core.PASSWORD_HINT);
+        if (!buildingSel.value) throw new Error('请选择楼宇');
         const r = await post('/api/v1/web/register', {
           name: $('rName').value.trim(), student_id: $('rSid').value.trim(),
-          room: $('rRoom').value.trim(),
+          room: $('rRoom').value.trim(), building: buildingSel.value,
           email: $('rEmail').value.trim(), code: $('rCode').value.trim(),
           password: $('rPw').value
         }, false);

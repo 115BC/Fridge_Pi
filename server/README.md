@@ -8,7 +8,7 @@ FastAPI + SQLite，为微信小程序提供登录鉴权、台账、三色提醒�
 | 角色 | 权限 |
 |------|------|
 | 学生 student | 登记物品、查看**自己**的存放（三色排序）、登记后查看开锁状态 |
-| 宿管 manager | 查看**全部**存放信息、按颜色筛选/搜索、**手动触发**到期提醒推送 |
+| 宿管 manager | 查看**全部**存放信息、按颜色筛选/搜索、**手动触发**到期邮件提醒 |
 | 超级管理员 admin | 宿管全部权限 + 账号角色管理 + 调试信息（Pi 心跳/解锁指令/事件流水/提醒记录） |
 
 首次登录默认为学生。产生第一个超管：把该用户 openid 填进 `config.yaml` 的
@@ -28,8 +28,9 @@ FastAPI + SQLite，为微信小程序提供登录鉴权、台账、三色提醒�
 
 | 键 | 说明 |
 |----|------|
-| `wechat.appid` / `secret` | 小程序凭证；**留空=开发模式**（前端把 code 当 openid，推送只记录不真发） |
-| `wechat.remind_template_id` | 到期提醒订阅消息模板 ID |
+| `wechat.appid` / `secret` | 小程序凭证；**留空=开发模式**（前端把 code 当 openid） |
+| `wechat.remind_template_id` | 已停用：提醒改走邮件，不再使用订阅消息模板 |
+| 环境变量 `SMTP_HOST/PORT/USER/PASSWORD/FROM` | 邮件发信配置；不配置时邮件只打印日志不真发 |
 | `security.jwt_secret` | 登录令牌签名，务必修改 |
 | `security.pi_secret` | **必须与树莓派 `pi/config.yaml` 的 `security.secret` 一致** |
 | `rules.warn_days` | 临期阈值天数 |
@@ -55,7 +56,8 @@ python main.py            # 默认 http://0.0.0.0:8001
 | GET | `/api/v1/items/mine` | 登录 | 我的存放（三色排序） |
 | GET | `/api/v1/items/{id}/unlock` | 登录 | 查询该物品开锁状态 |
 | GET | `/api/v1/items` | 宿管+ | 全部存放，支持 `color`/`q`/`status` |
-| POST | `/api/v1/reminders` | 宿管+ | 手动提醒：`{item_ids:[]}` 或 `{colors:["red","yellow"]}` |
+| POST | `/api/v1/reminders` | 宿管+ | 手动邮件提醒：`{item_ids:[]}` 或 `{colors:["red","yellow"]}` |
+| GET | `/api/v1/email-readiness` | 宿管+ | 缺邮箱/未验证的学生与宿管清单（宿管页提示补齐） |
 | GET | `/api/v1/users` | 超管 | 账号列表 |
 | POST | `/api/v1/users/{id}/role` | 超管 | 改角色 |
 | GET | `/api/v1/debug/pi` | 超管 | Pi 节点+解锁指令 |
@@ -64,9 +66,13 @@ python main.py            # 默认 http://0.0.0.0:8001
 | POST | `/api/v1/pi/unlock-result` | Pi | 解锁回执 |
 | POST | `/api/v1/pi/heartbeat` | Pi | 心跳上报 |
 
-## 订阅消息说明
+## 通知（邮件）
 
-微信「一次性订阅消息」需用户在小程序内**每次授权一次**才能推一条。当前实现：
-学生登记时调用 `wx.requestSubscribeMessage` 申请一次授权（`miniprogram/config.js` 填模板 ID 后生效），
-宿管点提醒即消耗该授权推送。若学校主体可申请**长期订阅消息**模板，则无需每次授权，更适合本场景。
-开发模式下不真发，只在提醒记录里写明「应向谁推送什么」，便于联调。
+所有面向学生的通知（到期提醒/超期批次/清理通知/排队叫号）与宿管的批次催清理都走邮件：
+SMTP 配置只从环境变量读取（`SMTP_HOST/PORT/USER/PASSWORD/FROM`），本地未配置时邮件打印到日志、不真发。
+收件人必须是**已绑定且已验证**的邮箱，缺邮箱或未验证会被跳过并在提醒记录里写明原因；
+宿管页会展示「邮件提醒缺收件人」清单（`GET /api/v1/email-readiness`）。
+宿管可对**任意在库物品**单独发提醒（`POST /api/v1/reminders` 带 `item_ids`），不要求先清理；
+「依规清理」动作会自动给主人发「已被清理」邮件（无主物品不发），响应里带 `mail` 结果，
+手动重发仍用 `POST /api/v1/items/{id}/notify-cleaned`。
+批次消息以 `status='sent'` 才算已提醒，被跳过/失败的下次调度会自动重试。

@@ -1,7 +1,7 @@
 /* 忘记密码：邮箱验证码重置 */
 (function (w) {
   'use strict';
-  const { post, toast } = w.Core;
+  const { post, toast, modal } = w.Core;
 
   function render(app) {
     app.innerHTML = `<div class="login-wrap"><div class="login-card">
@@ -21,19 +21,29 @@
     </div></div>`;
     const $ = id => document.getElementById(id);
     $('fBack').onclick = () => w.App.goLogin();
-    let cd = 0;
+    let sendBusy = false;
     $('fSend').onclick = async () => {
       const email = $('fEmail').value.trim();
       if (!email) return toast('请先填邮箱');
-      if (cd > 0) return;
+      if (sendBusy) return;
+      if (!await modal({ title: '确认发送', content: `将发送验证码到 ${email}，请确认邮箱无误。` })) return;
+      sendBusy = true;
+      const btn = $('fSend');
+      btn.disabled = true;
       try {
         await post('/api/v1/email/send-code', { email, purpose: 'reset' }, false);
-        toast('验证码已发送'); cd = 60;
-        const btn = $('fSend'); const t = setInterval(() => {
-          btn.textContent = cd + '秒后重发'; btn.disabled = true;
-          if (--cd <= 0) { clearInterval(t); btn.textContent = '发送验证码'; btn.disabled = false; }
+        toast('验证码已发送');
+        let cd = 60;
+        btn.textContent = cd + '秒后重发';
+        const t = setInterval(() => {
+          if (--cd <= 0) {
+            clearInterval(t); btn.textContent = '发送验证码';
+            btn.disabled = false; sendBusy = false;
+          } else btn.textContent = cd + '秒后重发';
         }, 1000);
-      } catch (e) { toast(e.message); }
+      } catch (e) {
+        toast(e.message); btn.disabled = false; sendBusy = false;
+      }
     };
     $('resetForm').onsubmit = async e => {
       e.preventDefault();

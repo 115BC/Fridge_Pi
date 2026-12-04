@@ -102,6 +102,18 @@ class Auth:
             raise HTTPException(401, "用户不存在")
         return public_user(dict(row))
 
+    def optional_user(self, authorization: Optional[str] = Header(None)) -> Optional[dict]:
+        """可选登录态：用于公开接口里区分"邮箱属于本人"。无效 token 一律当匿名。"""
+        if not authorization or not authorization.startswith("Bearer "):
+            return None
+        try:
+            payload = decode_jwt(authorization[7:], self.jwt_secret)
+        except HTTPException:
+            return None
+        row = db.conn().execute(
+            "SELECT * FROM users WHERE openid=?", (payload["openid"],)).fetchone()
+        return public_user(dict(row)) if row else None
+
     def require_role(self, *roles):
         def dep(user: dict = Depends(self.user)):
             if user["role"] not in roles:

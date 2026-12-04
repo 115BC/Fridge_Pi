@@ -39,7 +39,8 @@
           <div class="muted">楼宇：${esc(u.building || '待补登记')} · 在库额度：${esc(u.quota || 5)} 件</div>
           ${state.contact ? `<div class="muted" style="margin-top:8px">超管联系方式：${esc(state.contact)}
             <span class="copy" id="copyContact">复制</span></div>` : ''}
-          <div class="muted" style="margin-top:6px">${u.email ? `邮箱 ${esc(u.email)} · 学号 ${esc(u.student_id || '-')}`
+          <div class="muted" style="margin-top:6px">${u.email
+            ? `邮箱 ${esc(u.email)}${u.email_verified ? '' : ' · <span class="badge badge-yellow">未验证</span> <button class="btn btn-ghost btn-sm" id="btnVerifyEmail">验证邮箱</button>'} · 学号 ${esc(u.student_id || '-')}`
             : '<button class="btn btn-ghost btn-sm" id="btnBindEmail">绑定邮箱</button>'}</div>
           <div class="muted" style="margin-top:6px">楼宇或姓名有误？联系超管修改。</div>
         </div>
@@ -88,6 +89,7 @@
     const $ = id => document.getElementById(id);
     $('btnEditProfile') && ($('btnEditProfile').onclick = editProfile);
     $('btnBindEmail') && ($('btnBindEmail').onclick = bindEmail);
+    $('btnVerifyEmail') && ($('btnVerifyEmail').onclick = verifyEmail);
     $('copyContact') && ($('copyContact').onclick = () => w.Core.copy(state.contact));
     $('btnRefresh') && ($('btnRefresh').onclick = load);
     $('btnCancelQueue') && ($('btnCancelQueue').onclick = async () => {
@@ -148,7 +150,7 @@
     if (!email || !email.trim()) return;
     try {
       await w.Core.post('/api/v1/email/send-code',
-                        { email: email.trim(), purpose: 'bind' }, false);
+                        { email: email.trim(), purpose: 'bind' });
       const code = await w.Core.modal({ title: '邮箱验证码', content: '验证码已发送，请输入 6 位验证码',
                                         input: true, placeholder: '6位验证码' });
       if (!code || !code.trim()) return;
@@ -159,6 +161,23 @@
       toast('绑定成功：' + r.email);
       renderBody();
     } catch (e) { toast('绑定失败：' + e.message); }
+  }
+
+  async function verifyEmail() {
+    const email = (store.user && store.user.email) || '';
+    if (!email) return bindEmail();
+    if (!await w.Core.modal({ title: '验证邮箱', content: `将发送验证码到 ${email}，确认邮箱无误后继续。` })) return;
+    try {
+      await w.Core.post('/api/v1/email/send-code', { email, purpose: 'bind' });
+      const code = await w.Core.modal({ title: '邮箱验证码', content: '验证码已发送，请输入 6 位验证码',
+                                        input: true, placeholder: '6位验证码' });
+      if (!code || !code.trim()) return;
+      const r = await w.Core.post('/api/v1/web/bind-email', { email, code: code.trim() });
+      const me = await w.Core.get('/api/v1/me');
+      store.user = me.user;
+      toast('邮箱已验证：' + r.email);
+      renderBody();
+    } catch (e) { toast('验证失败：' + e.message); }
   }
 
   async function showQr(id) {

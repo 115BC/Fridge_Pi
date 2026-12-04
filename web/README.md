@@ -13,7 +13,7 @@
 
 ## 与小程序的能力差异
 - **扫码**：优先用浏览器 `BarcodeDetector` + 摄像头（需 HTTPS 或 localhost），不支持则弹框手动输入编码
-- **提醒触达**：网页没有微信订阅消息能力，通知以站内「通知历史」展示；微信推送继续由小程序承担
+- **提醒触达**：通知统一走**邮件**（后端 SMTP 发信，学生账号需绑定并验证邮箱）；宿管页会提示缺邮箱/未验证的学生名单，便于现场让其补齐
 - **CSV 导出**：`GET /api/v1/export/items.csv` → Blob 下载（替代 `wx.shareFileMessage`）
 - **拍照盘点**：读本地图片转 base64 → `POST /api/v1/stocktake_b64`（小程序因 callContainer 不支持 multipart 才走 base64，网站也可直接用 multipart `/stocktake`）
 

@@ -9,7 +9,7 @@
     filter: '', items: [], counts: {}, escCount: 0, cap: null, fridge: null,
     storageDays: 6, users: [], buildings: [], contact: '', logs: [],
     queue: [], calls: [], nodes: [], nodeEvents: [], debug: null,
-    unlockTip: '', stock: null
+    unlockTip: '', stock: null, emailReady: null
   };
 
   function render(app) {
@@ -123,14 +123,19 @@
     let d;
     try { d = await get('/api/v1/items?' + parts.join('&')); } catch (e) { box.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`; return; }
     S.items = d.items || []; S.counts = d.counts || {}; S.escCount = d.escalated_count || 0;
-    const [cap, fr] = await Promise.allSettled([
+    const [cap, fr, emr] = await Promise.allSettled([
       get('/api/v1/capacity?fridge_id=' + encodeURIComponent(currentFridge())),
-      get('/api/v1/fridge/state?fridge_id=' + encodeURIComponent(currentFridge()))
+      get('/api/v1/fridge/state?fridge_id=' + encodeURIComponent(currentFridge())),
+      get('/api/v1/email-readiness' + (S.building ? '?building=' + encodeURIComponent(S.building) : ''))
     ]);
     S.cap = cap.status === 'fulfilled' ? cap.value : null;
     S.fridge = fr.status === 'fulfilled' ? fr.value : null;
+    S.emailReady = emr.status === 'fulfilled' ? emr.value : null;
 
     const qs = S.building ? `?building=${encodeURIComponent(S.building)}` : '';
+    const em = S.emailReady || { missing: [], count: 0, managers_missing: [] };
+    const emNames = em.missing.slice(0, 6).map(u => `${u.name}(${u.room || '-'})`).join('、');
+    const emMgr = (em.managers_missing || []).map(u => `${u.name}(${u.reason})`).join('、');
     box.innerHTML = `
       <div class="card">
         <div class="counts">
@@ -143,6 +148,12 @@
           排队 ${S.fridge && S.fridge.queue_count || 0} 人 · 未处理呼叫 ${S.fridge && S.fridge.open_calls || 0} ·
           容量 ${S.cap ? (S.cap.used_ml / 1000).toFixed(1) + '/' + (S.cap.capacity_ml / 1000).toFixed(0) + 'L (' + S.cap.util_pct + '%)' : '-'}</div>
       </div>
+      ${(em.count || emMgr) ? `<div class="card" style="border-left:4px solid var(--danger)">
+        <div class="card-title" style="margin:0">邮件提醒缺收件人</div>
+        ${em.count ? `<div class="muted">${em.count} 名学生没有可用邮箱（${esc(emNames)}${em.count > 6 ? ` 等 ${em.count} 人` : ''}），
+          到期/清理/排队邮件会被跳过。请提醒他们在网站登录后绑定邮箱并完成验证。</div>` : ''}
+        ${emMgr ? `<div class="muted">宿管/超管账号缺邮箱：${esc(emMgr)}，批次清理提醒发不出去。</div>` : ''}
+      </div>` : ''}
       <div class="card">
         <div class="hd"><div class="card-title" style="margin:0">台账与操作</div>
           <div class="btn-row">
@@ -156,7 +167,7 @@
         <div class="toolbar">
           <button class="tab ${S.view === 'active' ? 'on' : ''}" data-v="active">在库</button>
           <button class="tab ${S.view === 'pending_claim' ? 'on' : ''}" data-v="pending_claim">待认领</button>
-          <button class="tab ${S.view === 'taken_out' ? 'on' : ''}" data-v="taken_out">已取出/归档</button>
+          <button class="tab ${S.view === 'archived' ? 'on' : ''}" data-v="archived">已取出/归档</button>
           <input id="mQ" placeholder="搜索物品/编码/姓名" value="${esc(S.q)}">
           <select id="mFilter">
             <option value="">全部颜色</option>
@@ -180,6 +191,7 @@
             <td data-label="存放至/编号">${esc(it.expire_at || '-')}<div class="muted">编号 ${esc(it.batch_no || '-')} · ${esc(it.stored_at || '')}</div></td>
             <td data-label="体积">${esc(it.volume_ml ? (it.volume_ml/1000).toFixed(1)+'L实测' : (it.vol_est_ml/1000).toFixed(1)+'L估')}</td>
             <td data-label="操作"><div class="row-actions">
+              ${S.view === 'archived' ? `<button class="btn btn-success btn-sm" data-act="restore" data-id="${it.id}" data-name="${esc(it.name)}">恢复在库</button>` : ''}
               ${it.status === 'active' ? `<button class="btn btn-primary btn-sm" data-act="unlock" data-code="${esc(it.code)}">开锁</button>` : ''}
               <button class="btn btn-ghost btn-sm" data-act="rename" data-id="${it.id}" data-name="${esc(it.name)}">改名</button>
               <button class="btn btn-ghost btn-sm" data-act="volume" data-id="${it.id}" data-vol="${esc(it.volume_ml || '')}">体积</button>
@@ -221,10 +233,11 @@
     on('btnStock', () => stocktake(box));
     on('btnStockClose', () => { S.stock = null; loadItems(box); });
     on('btnRemind', async () => {
-      if (!await modal({ title: '一键提醒', content: '向当前列表中的临期/超期物品主人推送微信提醒？' })) return;
+      if (!await modal({ title: '一键提醒', content: '向当前列表中的临期/超期物品主人发送邮件提醒？' })) return;
       try {
         const d = await post('/api/v1/reminders', { item_ids: S.items.map(i => i.id), building: S.building });
-        toast(`应发 ${d.total}，成功 ${d.sent}`);
+        const skip = d.total - d.sent;
+        toast(`应发 ${d.total}，成功 ${d.sent}` + (skip ? `，${skip} 人缺邮箱/未验证` : ''));
       } catch (e) { toast('提醒失败：' + e.message); }
     });
     on('btnCsv', () => exportCsv());
@@ -264,18 +277,30 @@
                        taken: ['标记已取出', `确认「${btn.dataset.name}」已由本人取走？`] };
       if (labels[a] && !await modal({ title: labels[a][0], content: labels[a][1] })) return;
       if (a === 'notify') {
-        try { const d = await post(`/api/v1/items/${id}/notify-cleaned`, {}); await modal({ title: '提醒结果', content: d.msg || '已发送', showCancel: false }); }
-        catch (e) { toast('失败：' + e.message); }
+        try {
+          const d = await post('/api/v1/reminders', { item_ids: [Number(id)] });
+          const r = (d.results || [])[0] || {};
+          await modal({ title: '提醒结果',
+                        content: r.sent ? `已邮件提醒「${r.owner || ''}」` : (r.msg || '未发送'),
+                        showCancel: false });
+        } catch (e) { toast('提醒失败：' + e.message); }
         return;
       }
-      if (a === 'restore') return action(id, 'restore', {}, box);
+      if (a === 'restore') {
+        if (!await modal({ title: '恢复在库', content: `将「${btn.dataset.name || ''}」从归档恢复为在库？` })) return;
+        return action(id, 'restore', {}, box);
+      }
       if (['pending','removed','taken'].includes(a)) return action(id, a, {}, box);
     });
   }
 
   async function action(id, act, extra, box) {
-    try { await post(`/api/v1/items/${id}/action`, Object.assign({ action: act }, extra));
-          toast('已处理'); loadItems(box); }
+    try {
+      const d = await post(`/api/v1/items/${id}/action`, Object.assign({ action: act }, extra));
+      toast(act === 'restore' ? '已恢复在库'
+        : d.mail ? (d.mail.sent ? '已清理，已邮件通知主人' : '已清理，邮件未发出：' + d.mail.msg) : '已处理');
+      loadItems(box);
+    }
     catch (e) { toast('失败：' + e.message); }
   }
 
@@ -326,10 +351,14 @@
                               { headers: { Authorization: 'Bearer ' + store.token } });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
+      a.href = url;
       a.download = `冰箱台账_${S.building || '全部'}_${Date.now()}.csv`;
-      a.click(); URL.revokeObjectURL(a.href);
+      document.body.appendChild(a);
+      a.click();
+      // 立即 revoke 会让部分浏览器（含微信内置）取消下载，延迟回收
+      setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 10000);
       toast('已导出');
     } catch (e) { toast('导出失败：' + e.message); }
   }
@@ -358,10 +387,11 @@
         ${S.users.map(u => `<tr><td class="t1" data-label="姓名/寝室"><b>${esc(u.name)}</b><div class="muted">${esc(u.room)} · ${esc(u.openid)}</div></td>
           <td data-label="楼宇">${esc(u.building || '未分楼')}</td><td data-label="角色">${ROLES[u.role] || u.role}</td><td data-label="额度">${esc(u.quota || 5)}</td>
           <td data-label="显示名/学号">${esc(u.web_username || '-')}<div class="muted">${esc(u.student_id || '')}</div></td>
-          <td data-label="邮箱">${esc(u.email || '未绑定')}</td><td data-label="操作"><div class="row-actions">
+          <td data-label="邮箱">${u.email ? esc(u.email) + (u.email_verified ? '' : ' <span class="badge badge-yellow">未验证</span>'
+            + (isA ? ` <button class="btn btn-ghost btn-sm" data-act="verifyemail" data-id="${u.id}" data-email="${esc(u.email)}">标记已验证</button>` : '')) : '<span class="badge badge-yellow">未绑定</span>'}</td><td data-label="操作"><div class="row-actions">
             <button class="btn btn-ghost btn-sm" data-act="profile" data-id="${u.id}" data-name="${esc(u.name)}" data-room="${esc(u.room)}">改资料</button>
-            ${isA ? `<button class="btn btn-ghost btn-sm" data-act="building" data-id="${u.id}" data-building="${esc(u.building)}">改楼</button>
-            <button class="btn btn-ghost btn-sm" data-act="role" data-id="${u.id}" data-role="${u.role}">改角色</button>` : ''}
+            <button class="btn btn-ghost btn-sm" data-act="building" data-id="${u.id}" data-building="${esc(u.building)}">改楼</button>
+            ${isA ? `<button class="btn btn-ghost btn-sm" data-act="role" data-id="${u.id}" data-role="${u.role}">改角色</button>` : ''}
             <button class="btn btn-ghost btn-sm" data-act="quota" data-id="${u.id}" data-quota="${esc(u.quota || 5)}">额度</button>
             ${isA ? `<button class="btn btn-primary btn-sm" data-act="web" data-id="${u.id}" data-name="${esc(u.name)}">${u.web_username ? '重置网站密码' : '开通网站账号'}</button>
             <button class="btn btn-ghost btn-sm" data-act="editall" data-id="${u.id}">改全部</button>
@@ -484,6 +514,10 @@
           await post(`/api/v1/admin/users/${id}/web-account`, { web_username: uname.trim(), password: pw, must_change_password: true });
         } else if (a === 'editall') {
           return editAllUser(id, box);
+        } else if (a === 'verifyemail') {
+          if (!await modal({ title: '标记邮箱已验证', content: `确认「${btn.dataset.email}」已验证？此操作不发邮件。` })) return;
+          await post(`/api/v1/admin/users/${id}/edit`, { email_verified: 1 });
+          return loadStudents(box);
         } else if (a === 'mailreset') {
           if (!await modal({ title: '邮件重置密码', content: `系统将生成随机密码发送到「${btn.dataset.name}」的邮箱，你看不到新密码。确定继续？` })) return;
           const r = await post(`/api/v1/admin/users/${id}/reset-password`, {});
@@ -546,7 +580,7 @@
     });
     on('btnNotifyQueue', async () => {
       if (!S.building) return toast('请先选择具体楼宇');
-      if (!await modal({ title: '通知排队学生', content: '推送微信提醒（1 小时内不重复）？' })) return;
+      if (!await modal({ title: '通知排队学生', content: '发送邮件提醒（1 小时内不重复）？' })) return;
       try { const d = await post('/api/v1/queue/notify', { fridge_id: currentFridge() }); toast(`已通知 ${d.sent} 人`); }
       catch (e) { toast('失败：' + e.message); }
     });

@@ -49,6 +49,8 @@ _db.execute("DELETE FROM items WHERE user_id IN (SELECT id FROM users WHERE open
 _db.execute("DELETE FROM users WHERE openid='dev_dev:stuD'")
 # 复位小A：上一轮残留 active 物品可能已达额度上限，登记用例会被 400 拒掉
 _db.execute("DELETE FROM items WHERE user_id IN (SELECT id FROM users WHERE openid='dev_dev:stuA')")
+# 上一轮 6f 会给小A绑邮箱，导致本轮"清理缺邮箱记录原因"用例失真
+_db.execute("UPDATE users SET email=NULL, email_verified=0 WHERE openid='dev_dev:stuA'")
 # 复位上锁/排队/呼叫与存放天数，保证本轮断言可重复
 _db.execute("DELETE FROM queue")
 _db.execute("DELETE FROM calls")
@@ -151,6 +153,8 @@ check("移入待认领区", a.get("ok") and any(i["id"] == item_b for i in lst["
 r3 = c.post(B + f"/api/v1/items/{item_b}/action", json={"action": "removed", "note": "公示3天到期清理"},
             headers=H(mgr["token"])).json()
 check("清理留痕", r3.get("status") == "removed")
+check("依规清理自动发提醒(缺邮箱记录原因)", isinstance(r3.get("mail"), dict)
+      and "未绑定" in (r3["mail"].get("msg") or ""), str(r3.get("mail")))
 
 # 4.5 学生自我管理 + 体积/容量/排序（双角色与新增能力）
 den4 = c.post(B + f"/api/v1/items/{item_a}/action", json={"action": "expire", "value": "2026-12-31"},
@@ -236,9 +240,9 @@ c.post(B + "/api/v1/admin/buildings", json={"name": "东楼", "fridge_id": "frid
 c.post(B + "/api/v1/admin/buildings", json={"name": "东楼", "fridge_id": "fridge-x"},
        headers=H(mgr["token"]))
 after = login("dev:stuD", building="东楼")
-check("已绑学生登录改楼无效(仍需超管)", after["user"]["building"] == "主楼", str(after["user"]["building"]))
-den_b = c.post(B + f"/api/v1/users/{uid_d}/building", json={"building": "东楼"}, headers=H(mgr2["token"]))
-check("宿管改学生楼宇被拒 403", den_b.status_code == 403, str(den_b.status_code))
+check("已绑学生登录改楼无效(仍需宿管/超管)", after["user"]["building"] == "主楼", str(after["user"]["building"]))
+mv_b = c.post(B + f"/api/v1/users/{uid_d}/building", json={"building": "东楼"}, headers=H(mgr2["token"]))
+check("宿管可改学生楼宇(登记修正后的兜底)", mv_b.status_code == 200, str(mv_b.status_code))
 mv = c.post(B + f"/api/v1/users/{uid_d}/building", json={"building": "东楼"}, headers=H(mgr["token"]))
 check("超管可改学生楼宇", mv.status_code == 200)
 prof = c.put(B + "/api/v1/me", json={"name": "小D", "room": "4-405"}, headers=H(stuD["token"]))
@@ -265,7 +269,25 @@ bl2 = c.get(B + "/api/v1/buildings").json()
 check("超管联系方式可设可见", ct.status_code == 200 and bl2.get("admin_contact") == "微信号 fridge-admin")
 rm1 = c.post(B + "/api/v1/reminders", json={"building": "东楼", "item_ids": [it_d["item_id"]]},
              headers=H(mgr2["token"])).json()
-check("提醒可按楼(无微信openid时容忍skipped)", rm1.get("total") == 1)
+check("提醒按楼(缺邮箱跳过并给原因)", rm1.get("total") == 1 and rm1.get("sent") == 0
+      and "未绑定" in ((rm1.get("results") or [{}])[0].get("msg") or ""), str(rm1)[:150])
+rm2 = c.post(B + "/api/v1/reminders", json={"item_ids": [it_d["item_id"]]}, headers=H(mgr2["token"])).json()
+check("在库物品可单独提醒(不用先清理)", rm2.get("total") == 1 and rm2.get("sent") == 0
+      and "未绑定" in ((rm2.get("results") or [{}])[0].get("msg") or ""), str(rm2)[:150])
+_db2 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
+_db2.execute("UPDATE users SET email='dev_stuD@example.com', email_verified=1 "
+             "WHERE openid='dev_dev:stuD'")
+_db2.commit(); _db2.close()
+rm3 = c.post(B + "/api/v1/reminders", json={"item_ids": [it_d["item_id"]]}, headers=H(mgr2["token"])).json()
+check("已验证邮箱提醒计入成功", rm3.get("total") == 1 and rm3.get("sent") == 1, str(rm3)[:150])
+_db3 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
+_db3.execute("UPDATE users SET email=NULL, email_verified=0 WHERE openid='dev_dev:stuD'")
+_db3.commit(); _db3.close()
+er = c.get(B + "/api/v1/email-readiness", headers=H(mgr2["token"]))
+check("邮件收件人缺失清单可查", er.status_code == 200 and er.json().get("count", 0) >= 1, str(er)[:100])
+check("缺邮箱清单不含系统账号「未认领」",
+      not any(u.get("name") == "未认领" for u in er.json().get("missing", [])),
+      str(er.json().get("missing"))[:100])
 c.post(B + "/api/v1/admin/buildings", json={"name": "临时楼", "fridge_id": "fridge-tmp"},
        headers=H(mgr["token"]))
 del_ok = c.delete(B + "/api/v1/admin/buildings/临时楼", headers=H(mgr["token"]))
@@ -360,7 +382,7 @@ t3 = c.post(B + "/api/v1/kiosk/login/start", json={}, headers=PS).json()["ticket
 c.post(B + "/api/v1/kiosk/login/confirm", json={"ticket": t3}, headers=H(stu["token"]))
 blocked = c.post(B + "/api/v1/kiosk/items", json={"name": "满柜酸奶", "category": "奶制品",
                  "login_ticket": t3}, headers=PS)
-check("上锁后学生登记被拒 403", blocked.status_code == 403 and "冰箱已满" in blocked.text,
+check("上锁后学生登记被拒 403", blocked.status_code == 403 and "已暂停学生存入" in blocked.text,
       str(blocked.status_code))
 q1 = c.post(B + "/api/v1/kiosk/queue", json={"login_ticket": t3, "name": "排队酸奶",
             "category": "奶制品"}, headers=PS).json()
@@ -587,6 +609,104 @@ check("bootstrap 未知 openid 被拒",
       c.post(B + "/api/v1/admin/web-account-init",
              json={"web_username": "x-" + uuid.uuid4().hex[:4], "password": "Boot@1234",
                    "openid": "no_such_openid"}, headers=PS).status_code == 404, "")
+
+# 6f. 邮箱验证闭环：超管改邮箱后本人可发码验证 / 他人邮箱不能借用 / 超管可强制标记
+import hashlib
+_db4 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
+_db4.row_factory = sqlite3.Row
+sid_a = _db4.execute("SELECT id FROM users WHERE openid='dev_dev:stuA'").fetchone()["id"]
+own_email = f"a-{uuid.uuid4().hex[:6]}@example.com"
+other_email = f"b-{uuid.uuid4().hex[:6]}@example.com"
+_db4.execute("UPDATE users SET email=?, email_verified=0 WHERE id=?", (own_email, sid_a))
+_db4.execute("UPDATE users SET email=?, email_verified=0 WHERE openid='dev_dev:mgrB'", (other_email,))
+_db4.commit(); _db4.close()
+
+r = c.post(B + "/api/v1/email/send-code",
+           json={"email": own_email, "purpose": "bind"}, headers=H(stu["token"]))
+check("本人邮箱可发绑定验证码", r.status_code == 200, str(r.status_code))
+r = c.post(B + "/api/v1/email/send-code",
+           json={"email": other_email, "purpose": "bind"}, headers=H(stu["token"]))
+check("他人邮箱不能发绑定验证码", r.status_code == 400, str(r.status_code))
+r = c.post(B + "/api/v1/email/send-code", json={"email": other_email, "purpose": "bind"})
+check("未登录不能给已绑定邮箱发码", r.status_code == 400, str(r.status_code))
+
+new_email = f"c-{uuid.uuid4().hex[:6]}@example.com"
+r = c.post(B + f"/api/v1/admin/users/{sid_a}/edit", json={"email": new_email},
+           headers=H(mgr["token"]))
+check("超管改邮箱后重置为未验证", r.status_code == 200
+      and r.json()["user"]["email_verified"] == 0, str(r.json())[:120])
+r = c.post(B + f"/api/v1/admin/users/{sid_a}/edit", json={"email_verified": 1},
+           headers=H(mgr["token"]))
+check("超管可标记邮箱已验证", r.status_code == 200
+      and r.json()["user"]["email_verified"] == 1, str(r.json())[:120])
+c.post(B + f"/api/v1/admin/users/{mgr2['user']['id']}/edit", json={"email": ""},
+       headers=H(mgr["token"]))
+r = c.post(B + f"/api/v1/admin/users/{mgr2['user']['id']}/edit", json={"email_verified": 1},
+           headers=H(mgr["token"]))
+check("无邮箱账号不能标记已验证", r.status_code == 400, str(r.status_code))
+
+# 6g. 网站注册：必须选楼宇，验证码注册后楼宇/邮箱验证态落库
+reg_email = f"reg-{uuid.uuid4().hex[:6]}@example.com"
+reg_code = "654321"
+_db5 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
+_db5.execute("INSERT INTO email_codes(email,code_hash,purpose,expires_at,created_at) "
+             "VALUES(?,?,?,datetime('now','localtime','+30 minutes'),datetime('now','localtime'))",
+             (reg_email, hashlib.sha256(reg_code.encode()).hexdigest(), "register"))
+_db5.commit(); _db5.close()
+reg_body = {"name": "注册回归", "student_id": "reg" + uuid.uuid4().hex[:10],
+            "room": "201", "email": reg_email, "code": reg_code, "password": "RegPass@123"}
+check("网站注册缺楼宇被拒 400",
+      c.post(B + "/api/v1/web/register", json=reg_body).status_code == 400)
+check("网站注册楼宇不存在被拒 400",
+      c.post(B + "/api/v1/web/register", json={**reg_body, "building": "不存在楼"})
+      .status_code == 400)
+r = c.post(B + "/api/v1/web/register", json={**reg_body, "building": "东楼"})
+check("网站注册可选楼宇且邮箱已验证", r.status_code == 200
+      and r.json()["user"]["building"] == "东楼"
+      and r.json()["user"]["email_verified"] == 1, str(r.json())[:150])
+
+# 6h. 已归档（已取出/已清理）恢复在库，宿管可操作
+arch_end = c.get(B + "/api/v1/items?status=archived", headers=H(mgr2["token"])).json()
+check("归档列表同时包含已取出和已清理",
+      any(i["id"] == item_a for i in arch_end["items"])
+      and any(i["id"] == item_b for i in arch_end["items"]), str(len(arch_end["items"])))
+r = c.post(B + f"/api/v1/items/{item_b}/action", json={"action": "restore"},
+           headers=H(mgr2["token"]))
+check("宿管可把已清理物品恢复在库", r.status_code == 200 and r.json()["status"] == "active",
+      str(r.json()))
+_db6 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
+cur = _db6.execute(
+    "INSERT INTO items(code,user_id,fridge_id,name,status,created_at,expire_at,stored_at,batch_no) "
+    "VALUES(?,?,?,?,?,datetime('now','localtime'),?,datetime('now','localtime'),1)",
+    ("RT" + uuid.uuid4().hex[:6], sid_a, "fridge-01", "恢复测已取出", "taken_out", exp_keep))
+rid_taken = cur.lastrowid
+_db6.commit(); _db6.close()
+r = c.post(B + f"/api/v1/items/{rid_taken}/action", json={"action": "restore"},
+           headers=H(mgr2["token"]))
+check("宿管可把已取出物品恢复在库", r.status_code == 200 and r.json()["status"] == "active",
+      str(r.json()))
+act_end = c.get(B + "/api/v1/items?status=active", headers=H(mgr2["token"])).json()
+check("恢复后重新计入在库", any(i["id"] == rid_taken for i in act_end["items"]), "")
+_db7 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
+_db7.execute("DELETE FROM items WHERE id=?", (rid_taken,)); _db7.commit(); _db7.close()
+
+# 6i. 学生触控屏登记时，以实际冰箱所在楼宇修正档案楼宇（注册选项仅初始值）
+me_d = c.get(B + "/api/v1/me", headers=H(stuD["token"])).json()["user"]
+check("小D登记前楼宇为东楼", me_d.get("building") == "东楼", str(me_d.get("building")))
+t3 = c.post(B + "/api/v1/kiosk/login/start", json={}, headers=PS).json()["ticket"]
+c.post(B + "/api/v1/kiosk/login/confirm", json={"ticket": t3}, headers=H(stuD["token"]))
+r8 = c.post(B + "/api/v1/kiosk/items", json={"name": "楼宇修正测试", "login_ticket": t3,
+                                             "fridge_id": "fridge-01"}, headers=PS).json()
+_db8 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
+row8 = _db8.execute("SELECT fridge_id FROM items WHERE id=?", (r8["item_id"],)).fetchone()
+row8u = _db8.execute("SELECT building FROM users WHERE openid='dev_dev:stuD'").fetchone()
+_db8.execute("DELETE FROM items WHERE id=?", (r8["item_id"],))
+_db8.execute("UPDATE users SET building='东楼' WHERE openid='dev_dev:stuD'")
+_db8.commit(); _db8.close()
+check("登记实际入主楼冰箱 fridge-01", row8 is not None and row8[0] == "fridge-01",
+      str(tuple(row8) if row8 else None))
+check("登记后档案楼宇修正为主楼", row8u is not None and row8u[0] == "主楼",
+      str(tuple(row8u) if row8u else None))
 
 n_fail = sum(1 for _, v in ok if not v)
 print(f"\n===== 回归结果: {len(ok)-n_fail}/{len(ok)} 通过 =====")
