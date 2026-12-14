@@ -161,6 +161,8 @@
             <button class="btn btn-success btn-sm" id="btnScanUnlock">扫标签开锁</button>
             <button class="btn btn-ghost btn-sm" id="btnStock">拍照盘点</button>
             <button class="btn btn-ghost btn-sm" id="btnRemind">一键提醒</button>
+            <button class="btn btn-ghost btn-sm" id="btnScanClean">扫标签清理</button>
+            <button class="btn btn-ghost btn-sm" id="btnCleanExpired">一键清理过期</button>
             <button class="btn btn-ghost btn-sm" id="btnCsv">导出 CSV</button>
             ${isAdmin() ? '<button class="btn btn-ghost btn-sm" id="btnDays">存放天数</button>' : ''}
           </div></div>
@@ -240,6 +242,16 @@
         toast(`应发 ${d.total}，成功 ${d.sent}` + (skip ? `，${skip} 人缺邮箱/未验证` : ''));
       } catch (e) { toast('提醒失败：' + e.message); }
     });
+    on('btnScanClean', () => w.Scanner.pickCode(code => cleanScanned(code, box)));
+    on('btnCleanExpired', async () => {
+      if (!await modal({ title: '一键清理过期',
+        content: `将${S.building ? '本楼' : '全部楼宇'}所有「存放至」早于今天的在库/待认领物品归档，并逐件邮件通知主人？` })) return;
+      try {
+        const d = await post('/api/v1/items/clean-expired', { building: S.building });
+        toast(d.total ? `已清理 ${d.total} 件，成功通知 ${d.sent} 人` : '没有已过期物品');
+        loadItems(box);
+      } catch (e) { toast('清理失败：' + e.message); }
+    });
     on('btnCsv', () => exportCsv());
     on('btnDays', async () => {
       const v = await modal({ title: '默认存放天数', content: `当前 ${S.storageDays} 天（1~60）`,
@@ -292,6 +304,20 @@
       }
       if (['pending','removed','taken'].includes(a)) return action(id, a, {}, box);
     });
+  }
+
+  async function cleanScanned(code, box) {
+    const c = (code || '').trim().toUpperCase();
+    if (!c) return;
+    try {
+      const it = await get(`/api/v1/items/by-code/${encodeURIComponent(c)}`);
+      if (!['active', 'pending_claim'].includes(it.status)) return toast('该物品已归档或不在库');
+      if (!await modal({ title: '扫码清理确认',
+        content: `确认清理「${it.name}」（编码 ${it.code}，主人 ${it.owner_name || '未认领'}，存放至 ${it.expire_at}）？将归档并邮件通知主人。` })) return;
+      const d = await post(`/api/v1/items/${it.id}/action`, { action: 'removed', note: '宿管扫码清理' });
+      toast(d.mail ? (d.mail.sent ? '已清理并邮件通知主人' : '已清理，邮件未发出：' + d.mail.msg) : '已清理');
+      loadItems(box);
+    } catch (e) { toast('扫码清理失败：' + e.message); }
   }
 
   async function action(id, act, extra, box) {

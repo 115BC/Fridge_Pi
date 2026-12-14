@@ -37,20 +37,20 @@ mgr = login("dev:mgrA", name="王超管", room="值班室", building="主楼")  
 import sqlite3
 from pathlib import Path
 _db = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
-# 开发登录 openid 形态为 "dev_" + 登录码（如 dev_dev:mgrA），旧写法 dev_mgrA 已不生效
-_db.execute("UPDATE users SET role='admin' WHERE openid IN ('dev_dev:mgrA','dev_mgrA')")
+# 开发登录 openid 形态为 "dev_" + 登录码去掉 "dev:" 前缀（dev:mgrA -> dev_mgrA），见 main.py 的 wx/login
+_db.execute("UPDATE users SET role='admin' WHERE openid='dev_mgrA'")
 _db.execute("INSERT OR IGNORE INTO buildings(name,fridge_id) VALUES('东楼','fridge-02')")
-_db.execute("INSERT OR IGNORE INTO users(openid,name,room,role,building) VALUES('dev_dev:mgrB','李宿管','值班室2','manager','东楼')")
-_db.execute("UPDATE users SET role='manager' WHERE openid='dev_dev:mgrB'")
+_db.execute("INSERT OR IGNORE INTO users(openid,name,room,role,building) VALUES('dev_mgrB','李宿管','值班室2','manager','东楼')")
+_db.execute("UPDATE users SET role='manager' WHERE openid='dev_mgrB'")
 # 李宿管固定归属东楼：全新库首登会绑主楼，分楼/跨楼用例须自包含，不依赖历史库状态
-_db.execute("UPDATE users SET building='东楼' WHERE openid='dev_dev:mgrB'")
+_db.execute("UPDATE users SET building='东楼' WHERE openid='dev_mgrB'")
 # 复位小D：上一轮可能已绑楼/已建物品，否则"绑定必选楼宇"用例会因持久库状态而失真
-_db.execute("DELETE FROM items WHERE user_id IN (SELECT id FROM users WHERE openid='dev_dev:stuD')")
-_db.execute("DELETE FROM users WHERE openid='dev_dev:stuD'")
+_db.execute("DELETE FROM items WHERE user_id IN (SELECT id FROM users WHERE openid='dev_stuD')")
+_db.execute("DELETE FROM users WHERE openid='dev_stuD'")
 # 复位小A：上一轮残留 active 物品可能已达额度上限，登记用例会被 400 拒掉
-_db.execute("DELETE FROM items WHERE user_id IN (SELECT id FROM users WHERE openid='dev_dev:stuA')")
+_db.execute("DELETE FROM items WHERE user_id IN (SELECT id FROM users WHERE openid='dev_stuA')")
 # 上一轮 6f 会给小A绑邮箱，导致本轮"清理缺邮箱记录原因"用例失真
-_db.execute("UPDATE users SET email=NULL, email_verified=0 WHERE openid='dev_dev:stuA'")
+_db.execute("UPDATE users SET email=NULL, email_verified=0 WHERE openid='dev_stuA'")
 # 复位上锁/排队/呼叫与存放天数，保证本轮断言可重复
 _db.execute("DELETE FROM queue")
 _db.execute("DELETE FROM calls")
@@ -204,26 +204,10 @@ check("宿管仍可管理物品", okitems.status_code == 200)
 qr = c.get(B + f"/api/v1/items/{item_a}/qr", headers=H(stu["token"])).json()
 check("取物二维码PNG", qr.get("code") == code_a and len(qr.get("png_base64", "")) > 100)
 
-# 5. 自动到期提醒（历史事件已触发过则直接通过；否则等 3 分钟调度窗口）
-fired = any(e["type"] == "auto_remind"
-            for e in c.get(B + "/api/v1/debug/events", headers=H(mgr["token"])).json()["events"])
-for _ in range(0 if fired else 90):
-    if fired:
-        break
-    evs = c.get(B + "/api/v1/debug/events", headers=H(mgr["token"])).json()["events"]
-    if any(e["type"] == "auto_remind" for e in evs):
-        fired = True
-    time.sleep(2)
-if fired:
-    check("调度自动提醒曾触发(历史或窗口内)", True)
-else:
-    print("INFO 调度自动提醒暂无记录（历史被清理且未到批次时刻），跳过断言")
-rem = c.get(B + "/api/v1/debug/events", headers=H(mgr["token"])).json()["reminders"]
-auto_rows = [x for x in rem if x["channel"] == "auto"]
-if auto_rows:
-    check("自动提醒 channel=auto", True, f"{len(auto_rows)} 条")
-else:
-    print("INFO 自动提醒记录为空（历史已清理或未到新批次），channel 检查跳过")
+# 5. 自动提醒：只保留到期前 1 天（存放第 6 天）那一次，不再每天推临期/超期
+_main_src = (Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8")
+check("自动提醒只保留到期前1天(无每日临期/超期批次)",
+      "auto_remind_loop" not in _main_src and "run_preexpire_reminders()" in _main_src)
 
 # 5.5 楼宇：绑定必选/不可自助改楼/超管改楼/宿管跨楼/按楼过滤与容量分机
 bl = c.get(B + "/api/v1/buildings").json()
@@ -276,12 +260,12 @@ check("在库物品可单独提醒(不用先清理)", rm2.get("total") == 1 and 
       and "未绑定" in ((rm2.get("results") or [{}])[0].get("msg") or ""), str(rm2)[:150])
 _db2 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
 _db2.execute("UPDATE users SET email='dev_stuD@example.com', email_verified=1 "
-             "WHERE openid='dev_dev:stuD'")
+             "WHERE openid='dev_stuD'")
 _db2.commit(); _db2.close()
 rm3 = c.post(B + "/api/v1/reminders", json={"item_ids": [it_d["item_id"]]}, headers=H(mgr2["token"])).json()
 check("已验证邮箱提醒计入成功", rm3.get("total") == 1 and rm3.get("sent") == 1, str(rm3)[:150])
 _db3 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
-_db3.execute("UPDATE users SET email=NULL, email_verified=0 WHERE openid='dev_dev:stuD'")
+_db3.execute("UPDATE users SET email=NULL, email_verified=0 WHERE openid='dev_stuD'")
 _db3.commit(); _db3.close()
 er = c.get(B + "/api/v1/email-readiness", headers=H(mgr2["token"]))
 check("邮件收件人缺失清单可查", er.status_code == 200 and er.json().get("count", 0) >= 1, str(er)[:100])
@@ -553,7 +537,7 @@ check("旧版心跳无供电字段兼容", mon6["power"] == {} and mon6["power_f
 web_user = "webtest-" + uuid.uuid4().hex[:6]
 web_pw = "WebTest@123"
 web_uid = [u for u in c.get(B + "/api/v1/users", headers=H(mgr["token"])).json()["users"]
-           if u["openid"] == "dev_dev:stuA"][0]["id"]
+           if u["openid"] == "dev_stuA"][0]["id"]
 r = c.post(B + f"/api/v1/admin/users/{web_uid}/web-account",
            json={"web_username": web_user, "password": web_pw}, headers=H(mgr["token"]))
 check("超管开通网站账号", r.status_code == 200, str(r.status_code))
@@ -590,11 +574,11 @@ check("用户列表不泄漏密码哈希",
 # 6e. Pi 密钥 bootstrap：网站账号体系首次上线时由派上开账号（超管自己还没网站账号时的通路）
 r = c.post(B + "/api/v1/admin/web-account-init",
            json={"web_username": "boot-" + uuid.uuid4().hex[:4], "password": "Boot@1234",
-                 "openid": "dev_dev:stuA"})
+                 "openid": "dev_stuA"})
 check("bootstrap 端点需 Pi 密钥", r.status_code == 401, str(r.status_code))
 boot_un = "boot-" + uuid.uuid4().hex[:4]
 r = c.post(B + "/api/v1/admin/web-account-init",
-           json={"web_username": boot_un, "password": "Boot@1234", "openid": "dev_dev:stuA"},
+           json={"web_username": boot_un, "password": "Boot@1234", "openid": "dev_stuA"},
            headers=PS)
 check("Pi 密钥可开通网站账号", r.status_code == 200 and r.json()["role"] == "student",
       str(r.status_code))
@@ -614,11 +598,11 @@ check("bootstrap 未知 openid 被拒",
 import hashlib
 _db4 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
 _db4.row_factory = sqlite3.Row
-sid_a = _db4.execute("SELECT id FROM users WHERE openid='dev_dev:stuA'").fetchone()["id"]
+sid_a = _db4.execute("SELECT id FROM users WHERE openid='dev_stuA'").fetchone()["id"]
 own_email = f"a-{uuid.uuid4().hex[:6]}@example.com"
 other_email = f"b-{uuid.uuid4().hex[:6]}@example.com"
 _db4.execute("UPDATE users SET email=?, email_verified=0 WHERE id=?", (own_email, sid_a))
-_db4.execute("UPDATE users SET email=?, email_verified=0 WHERE openid='dev_dev:mgrB'", (other_email,))
+_db4.execute("UPDATE users SET email=?, email_verified=0 WHERE openid='dev_mgrB'", (other_email,))
 _db4.commit(); _db4.close()
 
 r = c.post(B + "/api/v1/email/send-code",
@@ -699,14 +683,70 @@ r8 = c.post(B + "/api/v1/kiosk/items", json={"name": "楼宇修正测试", "logi
                                              "fridge_id": "fridge-01"}, headers=PS).json()
 _db8 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
 row8 = _db8.execute("SELECT fridge_id FROM items WHERE id=?", (r8["item_id"],)).fetchone()
-row8u = _db8.execute("SELECT building FROM users WHERE openid='dev_dev:stuD'").fetchone()
+row8u = _db8.execute("SELECT building FROM users WHERE openid='dev_stuD'").fetchone()
 _db8.execute("DELETE FROM items WHERE id=?", (r8["item_id"],))
-_db8.execute("UPDATE users SET building='东楼' WHERE openid='dev_dev:stuD'")
+_db8.execute("UPDATE users SET building='东楼' WHERE openid='dev_stuD'")
 _db8.commit(); _db8.close()
 check("登记实际入主楼冰箱 fridge-01", row8 is not None and row8[0] == "fridge-01",
       str(tuple(row8) if row8 else None))
 check("登记后档案楼宇修正为主楼", row8u is not None and row8u[0] == "主楼",
       str(tuple(row8u) if row8u else None))
+
+# 6j. 到期前1天提醒 / 一键清理过期 / 按标签码查询（扫码清理前置）
+kiosk_src = (Path(__file__).resolve().parent.parent.parent / "pi" / "static" / "kiosk.html").read_text(encoding="utf-8")
+check("屏幕显示标签号(到期日两位)而非批次号",
+      "标签号 ${labelNo(d.keep_until)}" in kiosk_src
+      and "编号 ${d.batch_no || \"-\"}" not in kiosk_src)
+check("扫码取出后先弹确认页(不等门锁回执)",
+      "if (r.sent) { hideTakeFail(); showConfirm(code, r.name, r.sentAt); return true; }" in kiosk_src
+      and "const done = await waitUnlock(code, msgId, doneMsg, sentAt);" not in kiosk_src)
+check("确认页只在本次开锁执行后才认门磁 cycle_done",
+      "unlockDone = (lu.at || 0) >= confirmSentAt;" in kiosk_src
+      and "const sentAt = Date.now() / 1000;" in kiosk_src
+      and 'fetch("/api/last_unlock")' in kiosk_src)
+check("关好门后先读 30 秒再回桌面(点按钮可立即完成)",
+      "if (s.cycle_done) { startCfmClosed(); return; }" in kiosk_src
+      and "cfmClosed = true; cfmCloseLeft = 30;" in kiosk_src
+      and "function tickCfmClosed()" in kiosk_src)
+
+_db9 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
+pre_code = "PRE" + uuid.uuid4().hex[:5].upper()
+exp_code = "EXP" + uuid.uuid4().hex[:5].upper()
+scan_code = "SCN" + uuid.uuid4().hex[:5].upper()
+_pre_user = _db9.execute("SELECT id FROM users WHERE openid='dev_stuD'").fetchone()[0]
+_db9.execute("UPDATE users SET email='pre@example.com', email_verified=1 WHERE id=?", (_pre_user,))
+for _code, _exp in [(pre_code, (datetime.date.today() + datetime.timedelta(days=1)).isoformat()),
+                    (exp_code, (datetime.date.today() - datetime.timedelta(days=1)).isoformat()),
+                    (scan_code, exp_keep)]:
+    _db9.execute("INSERT INTO items(code,user_id,fridge_id,name,status,created_at,expire_at,stored_at,batch_no) "
+                 "VALUES(?,?,?,?,?,datetime('now','localtime'),?,datetime('now','localtime'),1)",
+                 (_code, _pre_user, "fridge-02", "清理测试", "active", _exp))
+_db9.commit(); _db9.close()
+pre_r = c.post(B + "/api/v1/reminders/preexpire", json={}, headers=H(mgr2["token"]))
+check("到期前1天提醒可手动补发", pre_r.status_code == 200 and pre_r.json().get("total", 0) >= 1,
+      str(pre_r.json())[:100])
+_db10 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
+_db10.execute("UPDATE users SET email=NULL, email_verified=0 WHERE openid='dev_stuD'")
+pre_rows = _db10.execute("SELECT status,detail FROM reminders WHERE channel='preexpire' AND detail LIKE ?",
+                         (f"%{pre_code}%",)).fetchall()
+check("到期前1天提醒落库且成功送达", bool(pre_rows) and pre_rows[0][0] == 'sent'
+      and '邮件已发送' in pre_rows[0][1], str(pre_rows)[:120])
+_db10.close()
+by = c.get(B + f"/api/v1/items/by-code/{scan_code}", headers=H(mgr2["token"]))
+check("宿管可按标签码查物品(扫码清理前置)", by.status_code == 200
+      and by.json().get("code") == scan_code and by.json().get("owner_name") == "小D",
+      str(by.json())[:120])
+by_den = c.get(B + f"/api/v1/items/by-code/{scan_code}", headers=H(stu["token"]))
+check("学生不能按标签码查详情 403", by_den.status_code == 403, str(by_den.status_code))
+clean = c.post(B + "/api/v1/items/clean-expired", json={"building": "东楼"}, headers=H(mgr2["token"]))
+cl_item = next((r for r in clean.json().get("results", []) if r["code"] == exp_code), {})
+check("一键清理当天过期物品(归档+邮件)", clean.status_code == 200
+      and cl_item.get("mail", {}).get("sent") is True, str(clean.json())[:160])
+_db11 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
+st_exp = _db11.execute("SELECT status FROM items WHERE code=?", (exp_code,)).fetchone()
+_db11.execute("DELETE FROM items WHERE code IN (?,?,?)", (pre_code, exp_code, scan_code))
+_db11.commit(); _db11.close()
+check("过期清理后状态为 removed", st_exp is not None and st_exp[0] == "removed", str(st_exp))
 
 n_fail = sum(1 for _, v in ok if not v)
 print(f"\n===== 回归结果: {len(ok)-n_fail}/{len(ok)} 通过 =====")

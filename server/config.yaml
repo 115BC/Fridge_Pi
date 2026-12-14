@@ -19,9 +19,6 @@ rules:
   warn_days: 2                  # 临期阈值：到期前 N 天变黄
   unlock_valid_seconds: 120     # 解锁令牌有效期
   stocktake_keep_days: 7        # 盘点照片保留天数
-  auto_remind:                  # 自动到期提醒（临期+超期 推送到人）
-    enabled: true
-    times: ["08:00", "20:00"]   # 每天固定批次时刻，各触发一次
 
 print:
   pi_local_api: "http://127.0.0.1:8000"  # 方案B同机直调打印，如 http://127.0.0.1:8000；方案A留空则登记不打印

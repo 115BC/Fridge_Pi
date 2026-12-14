@@ -58,7 +58,6 @@ UNLOCK_TTL = CFG["rules"]["unlock_valid_seconds"]
 ADMIN_BOOTSTRAP_OPENIDS = set(CFG["bootstrap"].get("admin_openids") or [])
 MANAGER_BOOTSTRAP_OPENIDS = set(CFG["bootstrap"].get("manager_openids") or [])
 DEV_LOGIN = bool(CFG["wechat"].get("dev_login"))   # 仅内网调试：code 带 "dev:" 前缀时跳过微信验证
-AUTO = CFG["rules"].get("auto_remind", {})
 STOCK_KEEP_DAYS = CFG["rules"].get("stocktake_keep_days", 7)
 NODE_ONLINE_SECONDS = 60   # 心跳 10s 一次，超过 60s 没心跳判离线
 PI_LOCAL = (CFG["print"].get("pi_local_api") or "").rstrip("/")
@@ -193,21 +192,13 @@ async def _mail_user(u: dict, subject: str, body: str) -> tuple[bool, str]:
     return await run_in_threadpool(_send_mail, to, subject, body)
 
 
-async def auto_remind_loop():
-    """每天固定批次时刻，自动向超期/临期物品的学生各推一条提醒。"""
-    times = AUTO.get("times") or []
-    fired = set()
-    while True:
-        now = datetime.now()
-        key = (now.date().isoformat(), now.strftime("%H:%M"))
-        if now.strftime("%H:%M") in times and key not in fired:
-            fired.add(key)
-            try:
-                r = await do_remind(colors_want=["red", "yellow"], channel="auto")
-                db.log_event("auto_remind", "system", f"{r['total']} 件")
-            except Exception as e:
-                print(f"[auto_remind] 失败: {e}")
-        await asyncio.sleep(50)
+def _body_take_by_noon(owner_name: str, item_name: str, expire_at: str) -> str:
+    """未超期物品的取物提醒正文：到期日次日中午十二点前取出。"""
+    deadline = (datetime.strptime(expire_at[:10], "%Y-%m-%d").date()
+                + timedelta(days=1)).isoformat()
+    return (f"{owner_name or '同学'}，你的物品「{item_name}」存放至 {expire_at}，"
+            f"请于明日({deadline})中午十二点前到冰箱取出。\n"
+            f"超期未取将由宿管清理并邮件通知你。")
 
 
 async def run_batch_reminders() -> int:
@@ -265,9 +256,35 @@ async def run_batch_reminders() -> int:
     return sent
 
 
+async def run_preexpire_reminders() -> int:
+    """默认存放 6 天：到期前 1 天（存放第 6 天）给主人发邮件，按物品+到期日去重。"""
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    items = rows("SELECT i.*, u.name AS owner_name, u.email AS owner_email, "
+                 "u.email_verified AS owner_email_verified "
+                 "FROM items i JOIN users u ON u.id=i.user_id "
+                 "WHERE i.status IN ('active','pending_claim') AND i.expire_at=?", (tomorrow,))
+    unclaimed_id = ensure_unclaimed_user()["id"]
+    sent = 0
+    for it in items:
+        if it["user_id"] == unclaimed_id:
+            continue
+        tag = f"{it['expire_at']}|{it['code']}"
+        if _reminded(it["user_id"], "preexpire", tag):
+            continue
+        owner = {"email": it.get("owner_email"), "email_verified": it.get("owner_email_verified")}
+        body = _body_take_by_noon(it.get("owner_name"), it["name"], it["expire_at"])
+        ok, msg = await _mail_user(owner, f"寝室冰箱 - 「{it['name']}」明天到期", body)
+        _log_reminder(it["id"], it["user_id"], "preexpire", ok, f"{tag} {msg}")
+        sent += 1
+    if sent:
+        db.log_event("preexpire_remind", "system", f"到期前1天提醒 {sent} 件")
+    return sent
+
+
 async def batch_remind_loop():
     while True:
         try:
+            await run_preexpire_reminders()
             await run_batch_reminders()
         except Exception as e:
             print(f"[batch_remind] 失败: {e}")
@@ -315,8 +332,6 @@ async def lifespan(_: FastAPI):
     tasks = [asyncio.create_task(batch_remind_loop()),
              asyncio.create_task(awaiting_scan_loop()),
              asyncio.create_task(queue_expire_loop())]
-    if AUTO.get("enabled"):
-        tasks.append(asyncio.create_task(auto_remind_loop()))
     yield
     for t in tasks:
         t.cancel()
@@ -1076,9 +1091,11 @@ async def do_remind(item_ids: list[int] | None = None, colors_want: list[str] | 
         label = colors.label(color)
         owner = {"email": it.get("owner_email"),
                  "email_verified": it.get("owner_email_verified")}
-        body = (f"{it.get('owner_name') or '同学'}，你的物品「{it['name']}」"
-                f"（编码 {it['code']}）存放至 {it['expire_at']}，{label}，"
-                f"请及时到冰箱取出。\n超期未取将由宿管清理并邮件通知你。")
+        deadline = (datetime.strptime(it["expire_at"][:10], "%Y-%m-%d").date()
+                    + timedelta(days=1)).isoformat()
+        body = (f"{it.get('owner_name') or '同学'}，你的物品「{it['name']}」存放至 {it['expire_at']}，"
+                f"请于{deadline}中午十二点前到冰箱取出。\n"
+                f"超期未取将由宿管清理并邮件通知你。")
         ok, msg = await _mail_user(owner, f"寝室冰箱 - 「{it['name']}」{label}", body)
         c.execute("INSERT INTO reminders(item_id,user_id,actor_id,channel,status,detail) "
                   "VALUES(?,?,?,?,?,?)",
@@ -1101,6 +1118,14 @@ async def send_reminders(req: RemindReq, actor: dict = Depends(manager_dep)):
                         actor_id=actor["id"], building=req.building.strip())
     db.log_event("remind", actor["openid"], f"批量提醒 {d['total']} 件")
     return d
+
+
+@app.post("/api/v1/reminders/preexpire")
+async def send_preexpire_reminders(actor: dict = Depends(manager_dep)):
+    """立即补发「到期前 1 天」邮件；自动调度每小时也会跑，同一物品+日期只发一次。"""
+    n = await run_preexpire_reminders()
+    db.log_event("preexpire_manual", actor["openid"], f"{n} 件")
+    return {"total": n}
 
 
 @app.get("/api/v1/email-readiness")
@@ -1131,6 +1156,54 @@ class ItemActionReq(BaseModel):
     photo: str = ""                    # 处理照片 URL（如 /photos/xxx.jpg，可选）
     note: str = ""                     # 备注：谁处理、公示期等
     value: str = ""                    # action=expire 时：新的到期日 YYYY-MM-DD
+
+
+@app.get("/api/v1/items/by-code/{code}")
+def item_by_code(code: str, _: dict = Depends(manager_dep)):
+    """宿管扫标签码清理前查询详情；只给宿管+，普通学生不能扫别人标签查详情。"""
+    c = db.conn()
+    row = c.execute(
+        "SELECT i.*, u.name AS owner_name, u.room AS owner_room "
+        "FROM items i JOIN users u ON u.id=i.user_id WHERE i.code=?",
+        (code.strip().upper(),)).fetchone()
+    if not row:
+        raise HTTPException(404, "标签编码不存在")
+    item = colors.decorate([dict(row)], WARN_DAYS)[0]
+    return item
+
+
+class CleanExpiredReq(BaseModel):
+    building: str = ""          # 只清理某楼；留空=全部楼宇
+
+
+@app.post("/api/v1/items/clean-expired")
+async def clean_expired(req: CleanExpiredReq, user: dict = Depends(manager_dep)):
+    """一键清理当天（存放至早于今天）在库物品：归档 + 逐件邮件通知主人。"""
+    today = date.today().isoformat()
+    building_sql = (" AND i.fridge_id IN (SELECT fridge_id FROM buildings WHERE name=?)"
+                    if req.building.strip() else "")
+    args = [today] + ([req.building.strip()] if req.building.strip() else [])
+    items = rows("SELECT i.*, u.name AS owner_name, u.email AS owner_email, "
+                 "u.email_verified AS owner_email_verified "
+                 "FROM items i JOIN users u ON u.id=i.user_id "
+                 "WHERE i.status IN ('active','pending_claim') AND i.expire_at < ?"
+                 + building_sql, args)
+    unclaimed_id = ensure_unclaimed_user()["id"]
+    results = []
+    for it in items:
+        db.conn().execute("UPDATE items SET status='removed', escalated=0 WHERE id=?", (it["id"],))
+        db.log_event("item_removed", user["openid"],
+                     f"{it['code']} {it['name']} 一键清理过期 building={req.building}")
+        if it["user_id"] == unclaimed_id:
+            results.append({"id": it["id"], "code": it["code"], "name": it["name"],
+                            "mail": {"sent": False, "msg": "无主物品，没有可提醒的学生"}})
+            continue
+        ok, msg = await _mail_cleaned(it)
+        results.append({"id": it["id"], "code": it["code"], "name": it["name"],
+                        "mail": {"sent": ok, "msg": msg}})
+    db.log_event("clean_expired", user["openid"], f"{len(results)} 件")
+    return {"total": len(results), "sent": sum(1 for r in results if r["mail"]["sent"]),
+            "results": results}
 
 
 @app.post("/api/v1/items/{item_id}/action")

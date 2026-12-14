@@ -9,7 +9,7 @@ import numpy as np
 
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 
-CATEGORIES = ["水果", "蔬菜", "奶制品", "肉禽", "水产", "饮料", "零食熟食", "餐盒剩菜", "其他"]
+CATEGORIES = ["水果", "蔬菜", "奶制品", "饮料", "零食熟食", "餐盒剩菜", "其他"]
 
 # ImageNet 英文标签子串 -> 本地分类（建议用途，人工修正兜底）
 KEYWORD_MAP = {
@@ -21,10 +21,6 @@ KEYWORD_MAP = {
            "mushroom", "corn", "pea", "bean", "squash", "zucchini", "eggplant",
            "asparagus", "artichoke", "head cabbage"],
     "奶制品": ["cheese", "milk", "yogurt", "butter", "eggnog"],
-    "肉禽": ["beef", "pork", "lamb", "ham", "sausage", "bacon", "salami", "meat loaf",
-           "rib", "liver", "tongue", "chicken", "turkey", "goose", "duck", "hen", "ostrich"],
-    "水产": ["fish", "crab", "lobster", "shrimp", "mussel", "oyster", "squid",
-           "octopus", "snail", "clam", "sea cucumber", "stingray", "shark", "crayfish"],
     "饮料": ["bottle", "pop bottle", "beer glass", "coffee mug", "cup", "wine bottle",
            "water jug", "pitcher"],
     "零食熟食": ["bagel", "pretzel", "french loaf", "pizza", "burrito", "hotdog",

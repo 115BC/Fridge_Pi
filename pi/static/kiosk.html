@@ -226,7 +226,7 @@
 <!-- 取出结果确认页（60 秒无操作默认已取出） -->
 <div id="scr-confirm" class="hidden">
   <div class="card" style="text-align:center;padding:48px 16px;margin-top:40px">
-    <div class="guess" style="font-size:22px">箱门已开过，请确认这件物品：</div>
+    <div class="guess" style="font-size:22px">开锁指令已发出，请确认这件物品：</div>
     <div id="cfmTitle" style="font-size:30px;font-weight:600;margin:16px 0"></div>
     <div class="muted" id="cfmCount"></div>
     <div style="display:flex;gap:16px;margin-top:36px">
@@ -234,12 +234,19 @@
       <button class="big blue" style="flex:1" onclick="finishConfirm(false)">继续存放</button>
     </div>
   </div>
+  <div class="card hidden" id="cfmRetryCard">
+    <div class="guess" id="cfmRetryMsg" style="margin-top:0"></div>
+    <div style="display:flex;gap:16px;margin-top:12px">
+      <button class="big blue" style="flex:1" onclick="retryConfirmUnlock()">重试开锁</button>
+      <button class="big grey" style="flex:1" onclick="enterCall()">呼叫宿管</button>
+    </div>
+  </div>
 </div>
 
 <div id="doorAlarm" style="display:none;position:fixed;top:0;left:0;right:0;z-index:99;background:#c0392b;color:#fff;text-align:center;padding:10px;font-size:22px">⚠ 冰箱门未关好（锁舌未复位），请关严箱门</div>
 <script>
 const IDLE_MS = 90000;   // 无人操作 90 秒后回主页并登出、关闭摄像头
-const CATS = ["水果", "蔬菜", "奶制品", "肉禽", "水产", "饮料", "零食熟食", "餐盒剩菜", "其他"];
+const CATS = ["水果", "蔬菜", "奶制品", "饮料", "零食熟食", "餐盒剩菜", "其他"];
 
 let scr = "home", liveOn = false, idleTimer = null;
 let ui = { category: "其他" };                        // 当前登记分类
@@ -248,6 +255,7 @@ let offlineMode = false;
 
 /* ---------- 屏幕切换 ---------- */
 function show(name) {
+  if (scr === "confirm" && name !== "confirm") abortConfirm();   // 离开确认页即作废本次判定，不再自动归档
   scr = name;
   ["standby", "home", "login", "store", "confirm_store", "queue", "call", "take", "confirm"]
     .forEach(s => document.getElementById("scr-" + s).classList.toggle("hidden", s !== name));
@@ -303,6 +311,11 @@ function todayISO() {
   const t = new Date(), p = k => String(k).padStart(2, "0");
   return `${t.getFullYear()}-${p(t.getMonth() + 1)}-${p(t.getDate())}`;
 }
+// 标签右栏大号印的是「存放至」的日号（两位），不是批次号；屏幕显示必须与实物一致
+function labelNo(keep) {
+  const m = String(keep || "").match(/^\d{4}-\d{2}-(\d{2})/);
+  return m ? m[1] : "-";
+}
 
 /* ---------- 网络状态（断网仍可存入，联网后自动补录） ---------- */
 let netOnline = true, netPending = 0;
@@ -336,7 +349,7 @@ async function refreshHomeState() {
   const keep = addDays(fridge.today || todayISO(), fridge.storage_days || 6);
   document.getElementById("dayline").textContent = fridge.offline
     ? "当前离线：只能离线登记，联网后自动补录"
-    : `今日批次编号 ${fridge.batch_no || "-"} · 默认存放至 ${keep}（${fridge.storage_days || 6} 天）`;
+    : `今日批次 ${fridge.batch_no || "-"} · 默认存放至 ${keep}（${fridge.storage_days || 6} 天）`;
 }
 setInterval(() => { if (scr === "home") refreshHomeState(); }, 15000);
 
@@ -433,7 +446,7 @@ function openStore() {
   const days = fridge.storage_days || 6;
   const keep = addDays(fridge.today || todayISO(), days);
   document.getElementById("keepHint").textContent =
-    `存放至 ${keep}（默认 ${days} 天，宿管可调整）· 今日批次编号 ${fridge.batch_no || "-"}`;
+    `存放至 ${keep}（默认 ${days} 天，宿管可调整）· 今日批次 ${fridge.batch_no || "-"}`;
   renderStoreCats();
   setMsg("storeMsg", "", true);
 }
@@ -443,12 +456,9 @@ const QUICK = {
   "水果": ["苹果", "香蕉", "橙子", "西瓜", "葡萄", "草莓", "芒果", "火龙果"],
   "蔬菜": ["西红柿", "黄瓜", "生菜", "西兰花", "胡萝卜", "玉米", "辣椒"],
   "奶制品": ["牛奶", "酸奶", "奶酪", "黄油", "奶油", "豆浆"],
-  "肉禽": ["鸡胸肉", "猪肉", "牛肉", "香肠", "培根", "卤味"],
-  "水产": ["鱼", "虾", "蟹", "鱿鱼", "贝类"],
   "饮料": ["可乐", "雪碧", "果汁", "茶饮", "矿泉水", "功能饮料"],
   "零食熟食": ["披萨", "汉堡", "三明治", "蛋糕", "饼干", "巧克力"],
-  "餐盒剩菜": ["剩饭", "剩菜", "汤", "便当", "打包盒"],
-  "其他": ["药品", "护肤品", "冰镇饮料", "速食", "调味酱"]
+  "餐盒剩菜": ["剩饭", "剩菜", "汤", "便当", "打包盒"]
 };
 function renderCatsInto(catBox, chipBox, onPick) {
   catBox.innerHTML = "";
@@ -463,7 +473,7 @@ function renderCatsInto(catBox, chipBox, onPick) {
 }
 function renderChipsInto(chipBox, cat) {
   chipBox.innerHTML = "";
-  (QUICK[cat] || QUICK["其他"]).forEach(w => {
+  (QUICK[cat] || []).forEach(w => {
     const b = document.createElement("button");
     b.textContent = w;
     b.onclick = () => { ui.chipTarget && (ui.chipTarget.value = w); };
@@ -511,7 +521,7 @@ function openConfirmStore(d) {
   document.getElementById("csCode").textContent = d.code || "--------";
   document.getElementById("csName").textContent = d.name || "";
   document.getElementById("csMeta").textContent =
-    `编号 ${d.batch_no || "-"} · 存放至 ${d.keep_until || "-"}`;
+    `标签号 ${labelNo(d.keep_until)} · 存放至 ${d.keep_until || "-"} · 批次 ${d.batch_no || "-"}`;
   const warn = d.print === "failed" ? "标签打印失败，请把编号抄下来贴到物品上；" : "";
   document.getElementById("csTimeoutHint").textContent = d.offline
     ? "45 秒未识别返回首页（离线登记保留，不会取消）。"
@@ -546,7 +556,7 @@ async function confirmStoreWith(code) {
       setMsg("csMsg", "已入库（离线登记，联网后自动补录）· 已开锁，请放入物品并关严箱门", true);
     } else {
       await waitUnlock(code, "csMsg",
-        `已入库：编号 ${d.batch_no || "-"} · 存放至 ${d.keep_until || "-"} · 已开锁，请放入物品并关严箱门`,
+        `已入库：标签号 ${labelNo(d.keep_until)} · 存放至 ${d.keep_until || "-"} · 已开锁，请放入物品并关严箱门`,
         sentAt);
     }
     if (!offlineMode) { session = null; loginTicket = ""; }   // 登记完成立即登出，防止下一人冒用身份
@@ -657,18 +667,20 @@ async function waitUnlock(code, msgId, doneMsg, sentAt) {
 
 async function unlockByCode(code, msgId, doneMsg, busyGuard) {
   setMsg(msgId, "正在校验并通知冰箱开锁…", true);
+  // 指令发出前的本机时刻：派端轮询到指令才会真开锁并复位门磁，确认页靠它判断"这次开锁执行过没有"
   const sentAt = Date.now() / 1000;
+  // 开锁指令一旦被后端接受就进入确认页；门锁回执/门磁事件在确认页里继续判定，
+  // 不再让 waitUnlock 挡住「已取出/继续存放」弹窗。
   let name = "";
   try {
     const d = await post("/api/unlock_code", { code });
     name = d.name || "";
   } catch (e) {
     setMsg(msgId, "开锁失败：" + e.message, false);
-    busyGuard.v = false; return { done: false, sent: false };
+    busyGuard.v = false; return { sent: false, name: "", sentAt };
   }
-  const done = await waitUnlock(code, msgId, doneMsg, sentAt);
   busyGuard.v = false;
-  return { done, sent: true, name };
+  return { sent: true, name, sentAt };
 }
 
 /* 开锁指令已发出但没等到门锁回执：给明确的结果页，不让识别循环重复发指令 */
@@ -692,10 +704,8 @@ async function retryTake() {
   hideTakeFail();
   takeBusy.v = true;
   const r = await unlockByCode(code, "takeMsg", "已开锁，请取出物品并随手关严箱门", takeBusy);
-  if (r.done) { hideTakeFail(); showConfirm(code, r.name); return; }
-  showTakeFail(code, r.sent
-    ? "仍未收到门锁回执，请呼叫宿管，或长按冰箱上的实体应急按键开门。"
-    : "开锁请求没有送达（可能是网络问题），请重试或呼叫宿管。");
+  if (r.sent) { hideTakeFail(); showConfirm(code, r.name, r.sentAt); return; }
+  showTakeFail(code, "开锁请求没有送达（可能是网络问题），请重试或呼叫宿管。");
 }
 
 /* ---------- 满柜排队（不打印标签、不开锁） ---------- */
@@ -788,13 +798,13 @@ async function renderMyItems() {
     r.items.forEach(it => {
       const b = document.createElement("button");
       b.className = "big grey"; b.style.marginTop = "8px";
-      b.textContent = `${it.name} · 编号 ${it.batch_no || "-"} · 存放至 ${it.expire_at}`;
+      b.textContent = `${it.name} · 标签号 ${labelNo(it.expire_at)} · 存放至 ${it.expire_at}`;
       b.onclick = async () => {
         if (takeBusy.v) return;
         takeBusy.v = true;
         const r = await unlockByCode(it.code, "takeMsg", "已开锁，请取出物品并随手关严箱门", takeBusy);
-        if (r.done) showConfirm(it.code, it.name);
-        else if (r.sent) showTakeFail(it.code, TAKE_FAIL_MSG);
+        if (r.sent) showConfirm(it.code, it.name || r.name, r.sentAt);
+        else showTakeFail(it.code, "开锁请求没有送达，请重试或呼叫宿管。");
       };
       list.appendChild(b);
     });
@@ -807,13 +817,15 @@ async function takeWithCode(code) {
   takeBusy.v = true;
   setMsg("takeMsg", "已识别标签 " + code + "，正在开锁…", true);
   const r = await unlockByCode(code, "takeMsg", "已开锁，请取出物品并随手关严箱门", takeBusy);
-  if (r.done) { hideTakeFail(); showConfirm(code, r.name); return true; }
-  if (r.sent) showTakeFail(code, TAKE_FAIL_MSG);
+  if (r.sent) { hideTakeFail(); showConfirm(code, r.name, r.sentAt); return true; }
+  showTakeFail(code, "开锁请求没有送达，请重试或呼叫宿管。");
   return false;
 }
 
 /* ---------- 取出结果确认页：有反馈线按真实开合门判定；无反馈线退回 60 秒倒计时 ---------- */
 let confirmTimer = null, confirmLeft = 0, confirmCode = "", cfmPoll = null, cfmWaited = 0;
+let confirmGen = 0, confirmSentAt = 0, unlockDone = false, cfmBusy = false;
+let cfmClosed = false, cfmCloseLeft = 0, cfmCloseTimer = null;
 function legacyCfmTimer() {
   tickCfm();
   confirmTimer = setInterval(() => {
@@ -821,40 +833,117 @@ function legacyCfmTimer() {
     if (confirmLeft <= 0) finishConfirm(true);
   }, 1000);
 }
-function showConfirm(code, name) {
+function showConfirm(code, name, sentAt) {
+  confirmGen++;
   confirmCode = code; confirmLeft = 60; cfmWaited = 0;
+  confirmSentAt = sentAt || Date.now() / 1000;
+  unlockDone = false;
+  hideCfmRetry();
   show("confirm");
   document.getElementById("cfmTitle").textContent = name ? `「${name}」 ${code}` : `编码 ${code}`;
-  clearInterval(confirmTimer); clearInterval(cfmPoll);
-  confirmTimer = null; cfmPoll = null;
+  clearInterval(confirmTimer); clearInterval(cfmPoll); clearInterval(cfmCloseTimer);
+  confirmTimer = null; cfmPoll = null; cfmCloseTimer = null;
+  cfmClosed = false; cfmCloseLeft = 0;
+  const gen = confirmGen;
   fetch("/api/door_status").then(r => r.json()).then(st => {
+    if (gen !== confirmGen) return;
     if (st.has_feedback) {
-      document.getElementById("cfmCount").textContent = "取出物品后请随手关严箱门（检测到门已关好会自动完成）";
+      document.getElementById("cfmCount").textContent = "开锁指令执行中…";
       cfmPoll = setInterval(tickCfmDoor, 1000);
     } else {
       legacyCfmTimer();
     }
-  }).catch(legacyCfmTimer);
+  }).catch(() => { if (gen === confirmGen) legacyCfmTimer(); });
+}
+function showCfmRetry() {
+  document.getElementById("cfmRetryMsg").textContent =
+    "开锁指令 20 秒内没有执行。请重试，或长按冰箱上的实体按键开门。";
+  document.getElementById("cfmRetryCard").classList.remove("hidden");
+}
+function hideCfmRetry() { document.getElementById("cfmRetryCard").classList.add("hidden"); }
+async function retryConfirmUnlock() {
+  const code = confirmCode;
+  if (!code || takeBusy.v) return;
+  takeBusy.v = true;
+  const r = await unlockByCode(code, "takeMsg", "已开锁，请取出物品并随手关严箱门", takeBusy);
+  if (!r.sent) {
+    document.getElementById("cfmRetryMsg").textContent =
+      "开锁请求没有送达（可能是网络问题），请再试或呼叫宿管。";
+    return;
+  }
+  confirmGen++;
+  confirmSentAt = r.sentAt; unlockDone = false; cfmWaited = 0;
+  hideCfmRetry();
+  document.getElementById("cfmCount").textContent = "开锁指令执行中…";
+}
+function abortConfirm() {
+  confirmGen++;
+  clearInterval(confirmTimer); clearInterval(cfmPoll); clearInterval(cfmCloseTimer);
+  confirmTimer = null; cfmPoll = null; cfmCloseTimer = null;
+  cfmClosed = false; cfmCloseLeft = 0; confirmCode = "";
+  hideCfmRetry();
 }
 async function tickCfmDoor() {
-  cfmWaited++;
+  if (cfmBusy) return;
+  cfmBusy = true;
   try {
-    const s = await (await fetch("/api/door_status")).json();
-    if (s.cycle_done) { finishConfirm(true, "已检测到箱门关好，取出登记完成"); return; }
-  } catch (e) {}
-  document.getElementById("cfmCount").textContent =
-    `取出物品后请随手关严箱门（检测到门已关好会自动完成）· 已等待 ${cfmWaited} 秒`;
-  if (cfmWaited >= 120) finishConfirm(false, "未检测到开门取物，物品继续在库");
+    const gen = confirmGen, code = confirmCode;
+    if (!code) return;
+    cfmWaited++;
+    try {
+      // 指令只是「已发出」，派端轮询到才会真开锁并把门磁复位；执行前 cycle_done 是上一轮遗留的旧值，
+      // 直接认它会把物品误判成已取出并立刻跳回首页。
+      if (!unlockDone) {
+        const lu = await (await fetch("/api/last_unlock")).json();
+        if (gen !== confirmGen || !confirmCode) return;
+        unlockDone = (lu.at || 0) >= confirmSentAt;
+        if (!unlockDone) {
+          if (cfmWaited >= 20) showCfmRetry();
+          document.getElementById("cfmCount").textContent = `开锁指令执行中… 已等待 ${cfmWaited} 秒`;
+          if (cfmWaited >= 120) finishConfirm(false, "未检测到开门取物，物品继续在库");
+          return;
+        }
+      }
+      const s = await (await fetch("/api/door_status")).json();
+      if (gen !== confirmGen || !confirmCode) return;
+      if (s.cycle_done) { startCfmClosed(); return; }
+    } catch (e) {}
+    if (gen !== confirmGen || !confirmCode) return;
+    document.getElementById("cfmCount").textContent =
+      `取出物品后请随手关严箱门（检测到门已关好会自动完成）· 已等待 ${cfmWaited} 秒`;
+    if (cfmWaited >= 120) finishConfirm(false, "未检测到开门取物，物品继续在库");
+  } finally { cfmBusy = false; }
 }
 function tickCfm() {
   document.getElementById("cfmCount").textContent =
     `本页保持 ${confirmLeft} 秒，超时默认按"已取出"登记`;
 }
+// 门已关好：不再立刻跳回桌面，留 30 秒给现场点「已取出/继续存放」，到点按「已取出」自动完成
+function startCfmClosed() {
+  if (cfmClosed) return;
+  confirmGen++;
+  clearInterval(cfmPoll); cfmPoll = null;
+  hideCfmRetry();
+  cfmClosed = true; cfmCloseLeft = 30;
+  tickCfmClosed();
+  cfmCloseTimer = setInterval(tickCfmClosed, 1000);
+}
+function tickCfmClosed() {
+  if (!confirmCode || !cfmClosed) return;
+  poke();   // 倒计时期间别被 90 秒待机抢先踢回桌面
+  if (cfmCloseLeft <= 0) { finishConfirm(true, "已检测到箱门关好，取出登记完成"); return; }
+  document.getElementById("cfmCount").textContent =
+    `已检测到箱门关好，${cfmCloseLeft} 秒后自动按"已取出"完成登记（点下方按钮可立即完成）`;
+  cfmCloseLeft--;
+}
 async function finishConfirm(taken, msg) {
   if (!confirmCode) return;
-  clearInterval(confirmTimer); clearInterval(cfmPoll);
-  confirmTimer = null; cfmPoll = null;
+  confirmGen++;
+  clearInterval(confirmTimer); clearInterval(cfmPoll); clearInterval(cfmCloseTimer);
+  confirmTimer = null; cfmPoll = null; cfmCloseTimer = null;
+  cfmClosed = false; cfmCloseLeft = 0;
   const code = confirmCode; confirmCode = "";
+  hideCfmRetry();
   try { await post("/api/takeout_confirm", { code, taken }); } catch (e) {}
   setMsg("takeMsg", msg || (taken ? "已登记取出，台账归档" : "好的，物品继续在库"), true);
   goHome();

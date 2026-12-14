@@ -57,6 +57,9 @@ python main.py            # 默认 http://0.0.0.0:8001
 | GET | `/api/v1/items/{id}/unlock` | 登录 | 查询该物品开锁状态 |
 | GET | `/api/v1/items` | 宿管+ | 全部存放，支持 `color`/`q`/`status` |
 | POST | `/api/v1/reminders` | 宿管+ | 手动邮件提醒：`{item_ids:[]}` 或 `{colors:["red","yellow"]}` |
+| POST | `/api/v1/reminders/preexpire` | 宿管+ | 立即补发「到期前 1 天」邮件（自动调度每小时也跑，同物品+到期日去重） |
+| GET | `/api/v1/items/by-code/{code}` | 宿管+ | 按标签码查物品详情（扫码清理二次确认用） |
+| POST | `/api/v1/items/clean-expired` | 宿管+ | 一键清理当天已过期物品（归档+邮件）：`{building:""}` |
 | GET | `/api/v1/email-readiness` | 宿管+ | 缺邮箱/未验证的学生与宿管清单（宿管页提示补齐） |
 | GET | `/api/v1/users` | 超管 | 账号列表 |
 | POST | `/api/v1/users/{id}/role` | 超管 | 改角色 |
