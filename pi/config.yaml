@@ -27,4 +27,7 @@ server:
   port: 8000
 
 web:
-  site_url: ""            # 宿管入口二维码打开的网站地址，如 https://game.95270507.xyz:16666
+  site_urls:              # 二维码跳转站点，按优先级探测；第一个 /healthz 可达者生效
+    - "https://csedu.dynv6.net:9443"
+    - "https://game.95270507.xyz:16666"
+  site_url: ""            # 兼容旧配置；site_urls 为空时兜底

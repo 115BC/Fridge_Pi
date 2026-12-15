@@ -386,9 +386,34 @@ Page({
   },
   markTaken(e) {
     const it = e.currentTarget.dataset.it
+    const remain = Number(it.quantity || 1)
+    const ask = value => {
+      if (!Number.isInteger(value) || value < 0 || value > remain)
+        return wx.showToast({ title: `件数需为 0~${remain}`, icon: 'none' })
+      this.action(it.id, 'taken', { value: value === 0 ? 'all' : String(value) })
+    }
+    if (remain <= 1) return this.action(it.id, 'taken', { value: 'one' })
     wx.showModal({
-      title: '标记已取出', content: `确认「${it.name}」(${it.owner_name}) 已由本人取走？台账将归档，学生端同步消失。`,
-      success: r => r.confirm && this.action(it.id, 'taken')
+      title: '取出件数', editable: true,
+      placeholderText: `剩余 ${remain} 件，输入件数，0=全部取走`,
+      success: r => r.confirm && ask(parseInt(r.content, 10))
+    })
+  },
+  editQty(e) {
+    const it = e.currentTarget.dataset.it
+    const stored = Number(it.stored_quantity || it.quantity || 1)
+    wx.showModal({
+      title: `「${it.name || it.code}」剩余件数`, editable: true,
+      placeholderText: `存入 ${stored} 件，输入 0~${stored}，0=归档`,
+      success: r => {
+        if (!r.confirm) return
+        const n = parseInt(r.content, 10)
+        if (!Number.isInteger(n) || n < 0 || n > stored)
+          return wx.showToast({ title: `件数需为 0~${stored}`, icon: 'none' })
+        api.post(`/api/v1/items/${it.id}/quantity`, { quantity: n }).then(() => {
+          wx.showToast({ title: '已改件数', icon: 'success' }); this.load()
+        }).catch(err => wx.showToast({ title: '失败:' + (err.data && err.data.detail || ''), icon: 'none' }))
+      }
     })
   },
   setKeepUntil(e) {
@@ -400,8 +425,8 @@ Page({
       this.load()
     }).catch(err => wx.showToast({ title: '失败:' + (err.data && err.data.detail || ''), icon: 'none' }))
   },
-  action(id, act) {
-    api.post(`/api/v1/items/${id}/action`, { action: act }).then(() => {
+  action(id, act, extra = {}) {
+    api.post(`/api/v1/items/${id}/action`, Object.assign({ action: act }, extra)).then(() => {
       wx.showToast({ title: '已处理', icon: 'success' })
       this.load()
     }).catch(() => wx.showToast({ title: '操作失败', icon: 'none' }))
@@ -422,16 +447,25 @@ Page({
   editQuota(e) {
     const it = e.currentTarget.dataset.it
     wx.showModal({
-      title: `「${it.name || it.openid}」在库额度`, editable: true,
-      placeholderText: `当前 ${it.quota || 5} 件，输入新额度(1~50)`,
+      title: `「${it.name || it.openid}」最多存放类数`, editable: true,
+      placeholderText: `当前 ${it.quota || 5} 类，输入新上限(1~50)`,
       success: r => {
         if (!r.confirm) return
-        const n = parseInt(r.content)
-        if (!(n >= 1 && n <= 50)) return wx.showToast({ title: '请输入 1~50', icon: 'none' })
-        api.post(`/api/v1/users/${it.id}/quota`, { quota: n }).then(() => {
-          wx.showToast({ title: '已调整额度', icon: 'success' })
-          this.loadUsers()
-        }).catch(err => wx.showToast({ title: '失败:' + (err.data && err.data.detail || ''), icon: 'none' }))
+        const n = parseInt(r.content, 10)
+        if (!(n >= 1 && n <= 50)) return wx.showToast({ title: '类数需为 1~50', icon: 'none' })
+        wx.showModal({
+          title: `「${it.name || it.openid}」每类最多件数`, editable: true,
+          placeholderText: `当前 ${it.quota_per_class || 8} 件，输入新上限(1~50)`,
+          success: r2 => {
+            if (!r2.confirm) return
+            const m = parseInt(r2.content, 10)
+            if (!(m >= 1 && m <= 50)) return wx.showToast({ title: '件数需为 1~50', icon: 'none' })
+            api.post(`/api/v1/users/${it.id}/quota`, { quota: n, quota_per_class: m }).then(() => {
+              wx.showToast({ title: '已调整额度', icon: 'success' })
+              this.loadUsers()
+            }).catch(err => wx.showToast({ title: '失败:' + (err.data && err.data.detail || ''), icon: 'none' }))
+          }
+        })
       }
     })
   },

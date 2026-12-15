@@ -74,7 +74,7 @@
 - 通知只发邮件（SMTP 环境变量配置）：到期/清理/排队/批次催清理均发到已绑定且已验证的邮箱；每日自动在存放第 6 天（到期前 1 天）提醒主人（channel=`preexpire`，同物品+到期日去重）；宿管页「邮件提醒缺收件人」提示补齐（`/api/v1/email-readiness`，系统占位账号「未认领」不计入）
 - 照片落库（photos 表 LONGBLOB，`/photos/{name}` 从库读）
 - 数据运维：行级导出/导入迁移通道（`export-rows`/`import-rows`）+ 备份脚本（NAS 容器内 `backup.sh`/`container-backup.sh`）
-- 回归脚本 `scripts/test_planb.py`：**175 项端到端断言**（含贴标确认/批次存放至/5 分钟作废/扫码超时即时取消/楼宇登记修正/归档恢复/邮箱就绪清单/到期前1天提醒/扫码清理/一键清理过期/照片落库/超期升级/CSV/备份通道/开锁记录/待认领开锁/断网补录/排队/呼叫/上锁/存放天数/设备监控/供电电压与欠压留痕）
+- 回归脚本 `scripts/test_planb.py`：**238 项端到端断言**（含贴标确认/批次存放至/5 分钟作废/扫码超时即时取消/楼宇登记修正/归档恢复/邮箱就绪清单/到期前1天提醒/扫码清理/一键清理过期/照片落库/超期升级/CSV/备份通道/开锁记录/待认领开锁/断网补录/排队/呼叫/上锁/存放天数/设备监控/供电电压与欠压留痕）
 
 **`miniprogram/` 微信小程序（历史入口，保留代码）**
 - 登录/学生/宿管/超管页面与网站功能对齐，走 `wx.cloud.callContainer`；提醒已统一改为邮件（订阅消息停用）
@@ -114,7 +114,7 @@ cd web && python -m http.server 8088 --bind 127.0.0.1
 cd pi && pip install -r requirements.txt
 python app.py            # :8000，浏览器打开 http://<ip>:8000/kiosk
 
-# 4. 端到端回归（需 1/3 同机运行，167 项）
+# 4. 端到端回归（需 1/3 同机运行，238 项）
 python server/scripts/test_planb.py
 ```
 
@@ -131,7 +131,8 @@ python server/scripts/test_planb.py
 | 设置项 `storage_days` | 默认存放天数（默认 6，超管在网页改，1~60） |
 | `lock.feedback_gpio / pulse_seconds` | 锁状态反馈 GPIO / 开锁脉冲秒数（0.5~35s 规格内，实配 0.6） |
 | 环境变量 `SMTP_HOST/PORT/USER/PASSWORD/FROM` | 邮件发信配置；不配置时邮件只打印日志不真发 |
-| 环境变量 `PUBLIC_SITE_URL` | 二维码/扫码登录直达链接使用的网站入口；留空则用请求域名 |
+| 环境变量 `PUBLIC_SITE_URL` | 二维码/扫码登录直达链接使用的网站入口；留空则用请求域名（Pi 传入 `site_url` 时以其为准） |
+| `pi/config.yaml web.site_urls` | Pi 二维码主备站点，按序探测 `/healthz`；默认 csedu:9443 优先，不可达切 game:16666 |
 | 环境变量 `WEB_BOOTSTRAP_USERNAME/PASSWORD` | 空库首次启动创建超管（首次登录强制改密），创建后建议删除 |
 | 环境变量 `MYSQL_ADDRESS` | NAS 部署**留空**=SQLite；填了自动切 MySQL |
 | `ALLOW_DB_TRANSFER` | 行级迁移通道开关，平时留空/0 |

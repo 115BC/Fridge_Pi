@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS users(
   email TEXT,                         -- 任意邮箱；自助流程在业务层保证唯一
   student_id TEXT UNIQUE,                 -- 学号：注册必填，学生登录凭据
   email_verified INTEGER DEFAULT 0,
+  quota INTEGER NOT NULL DEFAULT 5,       -- 最多存放类数
+  quota_per_class INTEGER NOT NULL DEFAULT 8, -- 每类最多存放件数
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
@@ -48,7 +50,10 @@ CREATE TABLE IF NOT EXISTS items(
   fridge_id TEXT NOT NULL,
   name TEXT NOT NULL,
   category TEXT DEFAULT '',
-  quantity INTEGER DEFAULT 1,
+  quantity INTEGER DEFAULT 1,                 -- 剩余件数
+  stored_quantity INTEGER DEFAULT 1,           -- 原始存入件数
+  last_take_token TEXT DEFAULT '',              -- 取出确认幂等令牌
+  group_id TEXT DEFAULT '',                -- 同一次多类登记的批次分组
   expire_at TEXT NOT NULL,                 -- 存放至（原到期日，语义已改）YYYY-MM-DD
   status TEXT DEFAULT 'active',            -- awaiting_scan | active | pending_claim | taken_out | removed | cancelled
   stored_at TEXT,                          -- 存放日期 YYYY-MM-DD（批次编号与超期按它算）
@@ -139,6 +144,7 @@ CREATE TABLE IF NOT EXISTS users(
   student_id VARCHAR(32) UNIQUE,
   email_verified TINYINT DEFAULT 0,
   quota INT NOT NULL DEFAULT 5,
+  quota_per_class INT NOT NULL DEFAULT 8,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   KEY idx_users_email (email)
 );
@@ -160,6 +166,9 @@ CREATE TABLE IF NOT EXISTS items(
   name VARCHAR(128) NOT NULL,
   category VARCHAR(64) DEFAULT '',
   quantity INT DEFAULT 1,
+  stored_quantity INT DEFAULT 1,
+  last_take_token VARCHAR(64) DEFAULT '',
+  group_id VARCHAR(32) DEFAULT '',
   expire_at VARCHAR(16) NOT NULL,
   status VARCHAR(16) DEFAULT 'active',
   volume_ml INT,
@@ -392,7 +401,8 @@ def _sqlite_fix_users_constraints(c):
           email_verified INTEGER DEFAULT 0,
           created_at TEXT DEFAULT (datetime('now','localtime')),
           quota INTEGER NOT NULL DEFAULT 5,
-          building TEXT DEFAULT ''
+          building TEXT DEFAULT '',
+          quota_per_class INTEGER NOT NULL DEFAULT 8
         )""")
         old_cols = {r[1] for r in c.execute("PRAGMA table_info(users)").fetchall()}
         new_cols = [r[1] for r in c.execute("PRAGMA table_info(users_new)").fetchall()]
@@ -479,12 +489,17 @@ def init():
                          ("must_change_password", "TINYINT DEFAULT 0"),
                          ("email", "VARCHAR(128)"),
                          ("student_id", "VARCHAR(32) UNIQUE"),
-                         ("email_verified", "TINYINT DEFAULT 0")):
+                         ("email_verified", "TINYINT DEFAULT 0"),
+                         ("quota", "INT NOT NULL DEFAULT 5"),
+                         ("quota_per_class", "INT NOT NULL DEFAULT 8")):
             try:
                 c.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
             except Exception:
                 pass
-        for col, ddl in (("stored_at", "VARCHAR(16)"), ("batch_no", "INT")):
+        for col, ddl in (("stored_at", "VARCHAR(16)"), ("batch_no", "INT"),
+                         ("group_id", "VARCHAR(32) DEFAULT ''"),
+                         ("stored_quantity", "INT DEFAULT 0"),
+                         ("last_take_token", "VARCHAR(64) DEFAULT ''")):
             try:
                 c.execute(f"ALTER TABLE items ADD COLUMN {col} {ddl}")
             except Exception:
@@ -496,6 +511,8 @@ def init():
                 c.execute(f"ALTER TABLE pi_nodes ADD COLUMN {col} {ddl}")
             except Exception:
                 pass
+        c.execute("UPDATE items SET stored_quantity=quantity "
+                  "WHERE stored_quantity IS NULL OR stored_quantity=0")
         _mysql_remove_email_unique(c)
         _mysql_relax_web_username_unique(c)
     else:
@@ -506,7 +523,11 @@ def init():
             except sqlite3.OperationalError:
                 pass
             try:
-                c.execute("ALTER TABLE users ADD COLUMN quota INTEGER NOT NULL DEFAULT 5")  # 在库件数上限
+                c.execute("ALTER TABLE users ADD COLUMN quota INTEGER NOT NULL DEFAULT 5")  # 在库类数上限
+            except sqlite3.OperationalError:
+                pass
+            try:
+                c.execute("ALTER TABLE users ADD COLUMN quota_per_class INTEGER NOT NULL DEFAULT 8")  # 每类件数上限
             except sqlite3.OperationalError:
                 pass
             try:
@@ -528,11 +549,16 @@ def init():
                         "ALTER TABLE users ADD COLUMN student_id TEXT",
                         "ALTER TABLE users ADD COLUMN email_verified INTEGER DEFAULT 0",
                         "ALTER TABLE items ADD COLUMN stored_at TEXT",
-                        "ALTER TABLE items ADD COLUMN batch_no INTEGER"):
+                        "ALTER TABLE items ADD COLUMN batch_no INTEGER",
+                        "ALTER TABLE items ADD COLUMN group_id TEXT DEFAULT ''",
+                        "ALTER TABLE items ADD COLUMN stored_quantity INTEGER DEFAULT 0",
+                        "ALTER TABLE items ADD COLUMN last_take_token TEXT DEFAULT ''"):
                 try:
                     c.execute(sql)
                 except sqlite3.OperationalError:
                     pass
+            c.execute("UPDATE items SET stored_quantity=quantity "
+                      "WHERE stored_quantity IS NULL OR stored_quantity=0")
             for sql in ("ALTER TABLE pi_nodes ADD COLUMN ip TEXT DEFAULT ''",
                         "ALTER TABLE pi_nodes ADD COLUMN hostname TEXT DEFAULT ''",
                         "ALTER TABLE pi_nodes ADD COLUMN uptime_s INTEGER DEFAULT 0",

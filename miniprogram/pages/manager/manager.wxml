@@ -112,7 +112,7 @@
             <text wx:else class="badge badge-{{item.color}}">{{item.color_label}}</text>
           </view>
           <view class="muted">{{item.owner_name || '未署名'}} · {{item.owner_room || '无房间'}} · {{item.category}}</view>
-          <view class="muted">数量{{item.quantity}} · 约{{item.vol_l}}L{{item.vol_manual ? '（已修正）' : ''}} · 编号 {{item.batch_no || '-'}} · 存放至 {{item.expire_at}} · 编码 {{item.code}}</view>
+          <view class="muted">存入 {{item.stored_quantity || item.quantity || 1}} 件 · 剩 {{item.quantity}} 件 · 约{{item.vol_l}}L{{item.vol_manual ? '（已修正）' : ''}} · 编号 {{item.batch_no || '-'}} · 存放至 {{item.expire_at}} · 编码 {{item.code}}</view>
         </view>
         <view class="col">
           <view wx:if="{{view==='active'}}" class="btn btn-ghost btn-sm act" data-code="{{item.code}}" data-id="{{item.id}}" bindtap="unlockItem">开锁</view>
@@ -122,6 +122,7 @@
           <view class="btn btn-ghost btn-sm act" data-it="{{item}}" bindtap="editVolume">体积</view>
           <view wx:if="{{view==='active'}}" class="btn btn-ghost btn-sm act" data-id="{{item.id}}" bindtap="remindOne">提醒</view>
           <view wx:if="{{view==='active'}}" class="btn btn-ghost btn-sm act warn" data-it="{{item}}" bindtap="moveClaim">待认领</view>
+          <view wx:if="{{view==='active' || view==='pending_claim'}}" class="btn btn-ghost btn-sm act" data-it="{{item}}" bindtap="editQty">件数</view>
           <view wx:if="{{view==='active'}}" class="btn btn-ghost btn-sm act" data-it="{{item}}" bindtap="markTaken">已取出</view>
           <view wx:if="{{view==='pending_claim'}}" class="btn btn-ghost btn-sm act" data-it="{{item}}" bindtap="restoreItem">归还原位</view>
           <view wx:if="{{view==='pending_claim'}}" class="btn btn-ghost btn-sm act danger" data-it="{{item}}" bindtap="removeItem">清理留痕</view>
@@ -158,7 +159,7 @@
           <view class="li-name">{{item.name || '(未填名)'}}
             <text class="badge {{item.building ? 'badge-green' : 'badge-red'}}">{{item.building_label}}</text>
           </view>
-          <view class="muted">寝室 {{item.room || '-'}} · 在库额度 {{item.quota || 5}} 件</view>
+          <view class="muted">寝室 {{item.room || '-'}} · 最多 {{item.quota || 5}} 类 · 每类最多 {{item.quota_per_class || 8}} 件</view>
         </view>
         <view class="col">
           <view class="btn btn-ghost btn-sm act" data-it="{{item}}" bindtap="editStudent">改姓名/寝室</view>
@@ -223,7 +224,7 @@
       <view class="list-item">
         <view class="li-main">
           <view class="li-name">{{item.name || '(未填名)'}} <text class="badge badge-green">{{item.role_label}}</text></view>
-          <view class="muted">房间 {{item.room || '-'}} · 在库额度 {{item.quota || 5}} 件 · {{item.openid}}</view>
+          <view class="muted">房间 {{item.room || '-'}} · 最多 {{item.quota || 5}} 类 · 每类最多 {{item.quota_per_class || 8}} 件 · {{item.openid}}</view>
         </view>
         <view class="col">
           <view class="btn btn-ghost btn-sm act" data-it="{{item}}" bindtap="editQuota">额度</view>

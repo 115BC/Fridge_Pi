@@ -18,10 +18,10 @@ STOCK_STATUSES = ("active", "pending_claim")   # 都算物理在库
 
 def est_ml(item: dict) -> int:
     manual = item.get("volume_ml")
-    if manual:
-        return int(manual)
-    per = CATEGORY_VOL_ML.get((item.get("category") or "").strip(), DEFAULT_VOL_ML)
     qty = max(int(item.get("quantity") or 1), 1)
+    if manual:
+        return int(manual) * qty
+    per = CATEGORY_VOL_ML.get((item.get("category") or "").strip(), DEFAULT_VOL_ML)
     return per * qty
 
 

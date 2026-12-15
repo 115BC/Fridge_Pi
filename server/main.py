@@ -64,7 +64,7 @@ PI_LOCAL = (CFG["print"].get("pi_local_api") or "").rstrip("/")
 DEFAULT_CAPACITY_ML = int(CFG.get("fridge", {}).get("capacity_ml") or 150000)
 PHOTO_DIR = Path(CFG["paths"].get("photo_dir") or (db.DATA_DIR / "photos"))
 PHOTO_DIR.mkdir(parents=True, exist_ok=True)
-AWAIT_SCAN_MINUTES = 5      # 打印标签后多久没扫码/输码就作废
+AWAIT_SCAN_BUFFER_SECONDS = 120   # 后端兜底比屏幕动态限时多留 2 分钟
 QUEUE_EXPIRE_HOURS = 24     # 满柜排队多久未完成自动过期
 
 
@@ -291,18 +291,44 @@ async def batch_remind_loop():
         await asyncio.sleep(3600)
 
 
+def await_scan_seconds(total_qty: int, class_count: int) -> int:
+    """与触控屏一致：首件 60s，之后每件 +15s，每多一类 +60s，再加 2 分钟兜底。"""
+    total = max(1, int(total_qty or 1))
+    classes = max(1, int(class_count or 1))
+    return (60 + (total - 1) * 15 + (classes - 1) * 60) + AWAIT_SCAN_BUFFER_SECONDS
+
+
+def _await_created(row: dict) -> datetime | None:
+    try:
+        return datetime.strptime(str(row["created_at"])[:19], "%Y-%m-%d %H:%M:%S")
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
 async def awaiting_scan_loop():
-    """登记后 5 分钟内未扫标签/未输码 -> 作废；门自始至终没开，物品没进箱。"""
+    """未扫标签/未输码超过本批动态时限 -> 作废；门自始至终没开，物品没进箱。"""
     while True:
         try:
-            cutoff = (datetime.now() - timedelta(minutes=AWAIT_SCAN_MINUTES)
-                      ).strftime("%Y-%m-%d %H:%M:%S")
-            rs = rows("SELECT id FROM items WHERE status='awaiting_scan' AND created_at < ?",
-                      (cutoff,))
-            for r in rs:
-                db.conn().execute("UPDATE items SET status='cancelled' WHERE id=?", (r["id"],))
-            if rs:
-                db.log_event("awaiting_void", "system", f"{len(rs)} 条登记未扫码，已作废")
+            now = datetime.now()
+            voided = []
+            for r in rows("SELECT id, quantity, group_id, created_at FROM items "
+                          "WHERE status='awaiting_scan'"):
+                created = _await_created(r)
+                if not created:
+                    continue
+                gid = (r["group_id"] or "").strip()
+                if gid:
+                    group = rows("SELECT quantity FROM items WHERE group_id=? "
+                                 "AND status='awaiting_scan'", (gid,))
+                    total_qty = sum(int(g["quantity"] or 1) for g in group)
+                    classes = len(group)
+                else:
+                    total_qty, classes = int(r["quantity"] or 1), 1
+                if now - created > timedelta(seconds=await_scan_seconds(total_qty, classes)):
+                    db.conn().execute("UPDATE items SET status='cancelled' WHERE id=?", (r["id"],))
+                    voided.append(r["id"])
+            if voided:
+                db.log_event("awaiting_void", "system", f"{len(voided)} 条登记未扫码，已作废")
         except Exception as e:
             print(f"[awaiting] 失败: {e}")
         await asyncio.sleep(60)
@@ -533,6 +559,7 @@ class CreateUserReq(BaseModel):
     building: str
     role: str = "manager"
     quota: int = 5
+    quota_per_class: int = 8
     email: str = ""
     student_id: str = ""
     phone: str = ""
@@ -550,7 +577,9 @@ def create_user(req: CreateUserReq, admin: dict = Depends(admin_dep)):
     if req.role not in ("student", "manager", "admin"):
         raise HTTPException(400, "非法角色")
     if not (1 <= req.quota <= 50):
-        raise HTTPException(400, "额度需在 1~50 件之间")
+        raise HTTPException(400, "类数额度需在 1~50 之间")
+    if not (1 <= req.quota_per_class <= 50):
+        raise HTTPException(400, "每类件数额度需在 1~50 之间")
     try:
         email = emailer.normalized_admin_email(req.email)
     except ValueError as e:
@@ -566,10 +595,10 @@ def create_user(req: CreateUserReq, admin: dict = Depends(admin_dep)):
     openid = f"web-{uuid.uuid4().hex}"
     cur = c.execute(
         "INSERT INTO users(openid,name,room,phone,role,building,web_username,password_hash,"
-        "must_change_password,email,student_id,email_verified,quota) "
-        "VALUES(?,?,?,?,?,?,?,?,1,?,?,0,?)",
+        "must_change_password,email,student_id,email_verified,quota,quota_per_class) "
+        "VALUES(?,?,?,?,?,?,?,?,1,?,?,0,?,?)",
         (openid, name, room, req.phone.strip(), req.role, building, username,
-         hash_password(req.password), email, student_id, req.quota))
+         hash_password(req.password), email, student_id, req.quota, req.quota_per_class))
     user = public_user(dict(c.execute("SELECT * FROM users WHERE id=?",
                                       (cur.lastrowid,)).fetchone()))
     db.log_event("admin_user_create", admin["openid"],
@@ -838,17 +867,35 @@ class ItemReq(BaseModel):
 UNCLAIMED_OPENID = "unclaimed"
 
 
-def enforce_quota(user_id: int, role: str):
-    """学生同时在库物品默认最多 5 件，超出需宿管/超管在账号里调额度。"""
+def user_quotas(user_id: int) -> tuple[int, int]:
+    """返回 (最多存放类数, 每类最多件数)。"""
+    row = db.conn().execute("SELECT quota, quota_per_class FROM users WHERE id=?",
+                            (user_id,)).fetchone()
+    quota = int(row["quota"] or 5) if row else 5
+    per_class = int(row["quota_per_class"] or 8) if row else 8
+    return quota, per_class
+
+
+def enforce_quantity(role: str, user_id: int, quantity: int):
+    if quantity < 1:
+        raise HTTPException(400, "件数至少为 1 件")
+    per_class = 8 if role != "student" else user_quotas(user_id)[1]
+    if quantity > per_class:
+        raise HTTPException(400, f"每类最多存放 {per_class} 件")
+
+
+def enforce_quota(user_id: int, role: str, add_classes: int = 1):
+    """学生同时在库（含待扫码确认）物品默认最多 5 类，超出需宿管/超管在账号里调额度。"""
     if role != "student":
         return
     c = db.conn()
-    row = c.execute("SELECT quota FROM users WHERE id=?", (user_id,)).fetchone()
-    quota = (row["quota"] if row and row["quota"] else 5)
-    n = c.execute("SELECT COUNT(*) FROM items WHERE user_id=? AND status='active'",
-                  (user_id,)).fetchone()[0]
-    if n >= quota:
-        raise HTTPException(400, f"存放已达上限 {quota} 件，请联系宿管增加额度")
+    quota = user_quotas(user_id)[0]
+    n = c.execute("SELECT COUNT(*) FROM items WHERE user_id=? "
+                  "AND status IN ('active','awaiting_scan')", (user_id,)).fetchone()[0]
+    if n + add_classes > quota:
+        remaining = max(0, quota - n)
+        raise HTTPException(400, f"最多存放 {quota} 类，当前已占 {n} 类，剩余 {remaining} 类；"
+                                 f"本次需 {add_classes} 类，请联系宿管增加额度")
 
 
 def ensure_unclaimed_user() -> dict:
@@ -864,7 +911,8 @@ def ensure_unclaimed_user() -> dict:
 
 async def new_item(name: str, category: str, quantity: int, keep_until: str,
                    fridge_id: str, user_id: int, actor: str, status: str = "active",
-                   stored_at: str = "") -> dict:
+                   stored_at: str = "", group_id: str = "",
+                   auto_print: bool = True) -> dict:
     if not name.strip():
         raise HTTPException(400, "物品名不能为空")
     try:
@@ -880,14 +928,14 @@ async def new_item(name: str, category: str, quantity: int, keep_until: str,
     code = gen_code()
     c = db.conn()
     cur = c.execute(
-        "INSERT INTO items(code,user_id,fridge_id,name,category,quantity,expire_at,status,"
-        "stored_at,batch_no) VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (code, user_id, fridge_id, name.strip(), category, quantity, keep_until, status,
-         stored_at, bno))
+        "INSERT INTO items(code,user_id,fridge_id,name,category,quantity,stored_quantity,"
+        "group_id,expire_at,status,stored_at,batch_no) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (code, user_id, fridge_id, name.strip(), category, quantity, quantity, group_id,
+         keep_until, status, stored_at, bno))
     item_id = cur.lastrowid
     db.log_event("item_add", actor, f"{code} {name} 存放至{keep_until} 编号{bno}")
     print_status = "disabled"          # 未配置方案B本机派 API
-    if PI_LOCAL:
+    if auto_print and PI_LOCAL:
         try:
             async with httpx.AsyncClient(timeout=5) as cl:
                 owner = c.execute("SELECT name, room FROM users WHERE id=?",
@@ -900,7 +948,7 @@ async def new_item(name: str, category: str, quantity: int, keep_until: str,
         except Exception:
             print_status = "pi_unreachable"
     return {"item_id": item_id, "code": code, "batch_no": bno, "keep_until": keep_until,
-            "stored_at": stored_at,
+            "stored_at": stored_at, "group_id": group_id,
             "color": colors.color_of(keep_until, WARN_DAYS), "print": print_status}
 
 
@@ -940,6 +988,7 @@ async def create_item(req: ItemReq, user: dict = Depends(me_dep)):
     fridge_id = _building_fridge(user, req.fridge_id)
     if user["role"] == "student" and fridge_locked(fridge_id):
         raise HTTPException(403, "本楼冰箱已暂停学生存入，请先登记排队")
+    enforce_quantity(user["role"], user["id"], req.quantity)
     enforce_quota(user["id"], user["role"])
     keep = req.expire_at or batch.keep_until(date.today(), storage_days())
     return await new_item(req.name, req.category, req.quantity, keep,
@@ -964,7 +1013,7 @@ async def claim_item(code: str, user: dict = Depends(me_dep)):
     if row["user_id"] != un["id"]:
         owner = db.conn().execute("SELECT name FROM users WHERE id=?", (row["user_id"],)).fetchone()
         raise HTTPException(400, f"该物品已有主人（{owner['name'] if owner else '他人'}）")
-    enforce_quota(user["id"], user["role"])
+    enforce_quota(user["id"], user["role"], add_classes=1)
     db.conn().execute("UPDATE items SET user_id=?, status='active' WHERE id=?",
                       (user["id"], row["id"]))
     db.log_event("item_claim", user["openid"], f"{row['code']} {row['name']} 认领入个人台账")
@@ -1150,12 +1199,51 @@ def email_readiness(building: str = "", _: dict = Depends(manager_dep)):
     return {"missing": missing, "count": len(missing), "managers_missing": mgr_missing}
 
 
+def take_from_item(c, row, actor: str, qty: int = 1, value: str = "",
+                   token: str = "") -> dict:
+    """按件取出：quantity 减到 0 才归档。token 保证同一开锁指令重复确认只扣一次。"""
+    remaining = max(0, int(row["quantity"] or 1))
+    stored = max(remaining, int(row["stored_quantity"] or remaining))
+    current = {"ok": True, "status": row["status"], "quantity": remaining,
+               "stored_quantity": stored, "taken_qty": 0}
+    if remaining <= 0:
+        return {**current, "already": True}
+    token = (token or "")[:64]
+    if token and (row["last_take_token"] or "") == token:
+        return {**current, "already": True}
+    mode = (value or "").strip()
+    if mode == "all":
+        take = remaining
+    else:
+        if mode and mode != "one":
+            try:
+                qty = int(mode)
+            except ValueError:
+                raise HTTPException(400, "取出件数格式错误")
+        take = min(max(1, int(qty or 1)), remaining)
+    left = remaining - take
+    if left <= 0:
+        c.execute("UPDATE items SET quantity=0, status='taken_out', escalated=0, "
+                  "last_take_token=? WHERE id=?", (token, row["id"]))
+        status = "taken_out"
+    else:
+        c.execute("UPDATE items SET quantity=?, last_take_token=? WHERE id=?",
+                  (left, token, row["id"]))
+        status = row["status"]
+    db.log_event("item_taken", actor,
+                 f"{row['code']} {row['name']} 取{take}件 剩{left}")
+    return {"ok": True, "status": status, "quantity": left,
+            "stored_quantity": stored, "taken_qty": take}
+
+
 # ---------- 物品操作：本人（标记取出/改到期日）+ 宿管（待认领流转/清理留痕）----------
 class ItemActionReq(BaseModel):
     action: str                        # taken | rename | expire | pending_claim | removed | restore
     photo: str = ""                    # 处理照片 URL（如 /photos/xxx.jpg，可选）
     note: str = ""                     # 备注：谁处理、公示期等
-    value: str = ""                    # action=expire 时：新的到期日 YYYY-MM-DD
+    value: str = ""                    # expire=日期；taken=one/all 或数字件数
+    qty: int = 1                       # taken 时取几件
+    token: str = ""                    # taken 幂等令牌
 
 
 @app.get("/api/v1/items/by-code/{code}")
@@ -1215,15 +1303,14 @@ async def item_action(item_id: int, req: ItemActionReq, user: dict = Depends(me_
     is_manager = user["role"] in ("manager", "admin")
     is_owner = row["user_id"] == user["id"]
 
-    if req.action == "taken":          # 学生本人（或宿管代操作）：取出登记
+    if req.action == "taken":          # 学生本人（或宿管代操作）：按件取出
         if not (is_owner or is_manager):
             raise HTTPException(403, "只能操作自己的物品")
-        if row["status"] != "active":
+        if row["status"] not in ("active", "pending_claim"):
             raise HTTPException(400, "物品不在库")
-        c.execute("UPDATE items SET status='taken_out' WHERE id=?", (item_id,))
-        c.execute("UPDATE items SET escalated=0 WHERE id=?", (item_id,))
-        db.log_event("item_taken", user["openid"], f"{row['code']} {row['name']}")
-        return {"ok": True, "status": "taken_out"}
+        if not (1 <= int(req.qty or 1) <= 50):
+            raise HTTPException(400, "取出件数需在 1~50 之间")
+        return take_from_item(c, row, user["openid"], req.qty, req.value, req.token)
 
     if req.action == "rename":         # 学生本人（或宿管）：改名
         if not (is_owner or is_manager):
@@ -1255,7 +1342,12 @@ async def item_action(item_id: int, req: ItemActionReq, user: dict = Depends(me_
     if req.action not in target:
         raise HTTPException(400, "非法操作")
     old_status = row["status"]
-    c.execute("UPDATE items SET status=? WHERE id=?", (target[req.action], item_id))
+    if req.action == "restore":
+        stored = max(1, int(row["stored_quantity"] or row["quantity"] or 1))
+        c.execute("UPDATE items SET status=?, quantity=?, last_take_token='' WHERE id=?",
+                  (target[req.action], stored, item_id))
+    else:
+        c.execute("UPDATE items SET status=? WHERE id=?", (target[req.action], item_id))
     c.execute("UPDATE items SET escalated=0 WHERE id=?", (item_id,))
     db.log_event(f"item_{req.action}", user["openid"],
                  f"{row['code']} {row['name']} photo={req.photo} note={req.note}")
@@ -1270,6 +1362,37 @@ async def item_action(item_id: int, req: ItemActionReq, user: dict = Depends(me_
             ok, msg = await _mail_cleaned(fresh)
             resp["mail"] = {"sent": ok, "msg": msg}
     return resp
+
+
+class ItemQuantityReq(BaseModel):
+    quantity: int                      # 剩余件数；0=归档保留记录
+
+
+@app.post("/api/v1/items/{item_id}/quantity")
+def set_item_quantity(item_id: int, req: ItemQuantityReq,
+                      user: dict = Depends(manager_dep)):
+    """宿管/超管修正当前剩余件数；不改原始存入件数，归零自动归档。"""
+    c = db.conn()
+    row = c.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "物品不存在")
+    if row["status"] not in ("active", "pending_claim"):
+        raise HTTPException(400, "只能修改在库/待认领物品件数")
+    stored = max(1, int(row["stored_quantity"] or row["quantity"] or 1))
+    if not (0 <= req.quantity <= stored):
+        raise HTTPException(400, f"件数需在 0~{stored} 之间")
+    old = int(row["quantity"] or 1)
+    if req.quantity == 0:
+        c.execute("UPDATE items SET quantity=0, status='taken_out', escalated=0 WHERE id=?",
+                  (item_id,))
+        status = "taken_out"
+    else:
+        c.execute("UPDATE items SET quantity=? WHERE id=?", (req.quantity, item_id))
+        status = row["status"]
+    db.log_event("item_quantity_edit", user["openid"],
+                 f"{row['code']} {row['name']} {old}->{req.quantity}件")
+    return {"ok": True, "status": status, "quantity": req.quantity,
+            "stored_quantity": stored}
 
 
 # ---------- 宿管：容量与体积修正 ----------
@@ -1504,18 +1627,30 @@ def set_role(user_id: int, req: RoleReq, admin: dict = Depends(admin_dep)):
 
 
 class QuotaReq(BaseModel):
-    quota: int
+    quota: Optional[int] = None
+    quota_per_class: Optional[int] = None
 
 
 @app.post("/api/v1/users/{user_id}/quota")
 def set_quota(user_id: int, req: QuotaReq, user: dict = Depends(manager_dep)):
-    if not (1 <= req.quota <= 50):
-        raise HTTPException(400, "额度需在 1~50 件之间")
-    if not db.conn().execute("SELECT id FROM users WHERE id=?", (user_id,)).fetchone():
+    if req.quota is None and req.quota_per_class is None:
+        raise HTTPException(400, "请至少提供类数或每类件数额度")
+    if req.quota is not None and not (1 <= req.quota <= 50):
+        raise HTTPException(400, "类数额度需在 1~50 之间")
+    if req.quota_per_class is not None and not (1 <= req.quota_per_class <= 50):
+        raise HTTPException(400, "每类件数额度需在 1~50 之间")
+    c = db.conn()
+    row = c.execute("SELECT quota, quota_per_class FROM users WHERE id=?", (user_id,)).fetchone()
+    if not row:
         raise HTTPException(404, "用户不存在")
-    db.conn().execute("UPDATE users SET quota=? WHERE id=?", (req.quota, user_id))
-    db.log_event("quota_set", user["openid"], f"user#{user_id} -> {req.quota} 件")
-    return {"ok": True, "quota": req.quota}
+    final_quota = req.quota if req.quota is not None else (row["quota"] or 5)
+    final_per = (req.quota_per_class if req.quota_per_class is not None
+                 else (row["quota_per_class"] or 8))
+    c.execute("UPDATE users SET quota=?, quota_per_class=? WHERE id=?",
+              (final_quota, final_per, user_id))
+    db.log_event("quota_set", user["openid"],
+                 f"user#{user_id} -> {final_quota} 类 · 每类 {final_per} 件")
+    return {"ok": True, "quota": final_quota, "quota_per_class": final_per}
 
 
 class AdminEditUserReq(BaseModel):
@@ -1524,6 +1659,7 @@ class AdminEditUserReq(BaseModel):
     building: Optional[str] = None
     role: Optional[str] = None
     quota: Optional[int] = None
+    quota_per_class: Optional[int] = None
     email: Optional[str] = None
     student_id: Optional[str] = None
     web_username: Optional[str] = None
@@ -1542,7 +1678,7 @@ def admin_edit_user(user_id: int, req: AdminEditUserReq,
     data = req.model_dump(exclude_unset=True)
     if not data:
         raise HTTPException(400, "没有要修改的字段")
-    allowed = {"name", "room", "building", "role", "quota", "email",
+    allowed = {"name", "room", "building", "role", "quota", "quota_per_class", "email",
                "student_id", "web_username", "phone", "email_verified"}
     data = {k: v for k, v in data.items() if k in allowed}
     if "role" in data and data["role"] not in ("student", "manager", "admin"):
@@ -1550,7 +1686,9 @@ def admin_edit_user(user_id: int, req: AdminEditUserReq,
     if "role" in data and user_id == admin["id"] and data["role"] != row["role"]:
         raise HTTPException(400, "不能修改自己的角色（防止自锁）")
     if "quota" in data and not (1 <= data["quota"] <= 50):
-        raise HTTPException(400, "额度需在 1~50 件之间")
+        raise HTTPException(400, "类数额度需在 1~50 之间")
+    if "quota_per_class" in data and not (1 <= data["quota_per_class"] <= 50):
+        raise HTTPException(400, "每类件数额度需在 1~50 之间")
     if "building" in data and data["building"] and not c.execute(
             "SELECT name FROM buildings WHERE name=?", (data["building"],)).fetchone():
         raise HTTPException(400, "楼宇不存在")
@@ -1654,13 +1792,19 @@ def _ticket_user(ticket: str) -> Optional[dict]:
     return t["user"]
 
 
+class KioskLoginStartReq(BaseModel):
+    site_url: str = ""     # Pi 探测后指定的二维码站点地址；为空则沿用服务端配置
+
+
 @app.post("/api/v1/kiosk/login/start")
-def login_start(request: Request, _: None = Depends(_pi_auth)):
+def login_start(req: KioskLoginStartReq, request: Request, _: None = Depends(_pi_auth)):
     ticket = uuid.uuid4().hex
     now = time.time()
     for k in [k for k, v in LOGIN_TICKETS.items() if now - v["created"] > LOGIN_SESSION_TTL * 2]:
         LOGIN_TICKETS.pop(k, None)
-    site = PUBLIC_SITE_URL or str(request.base_url).rstrip("/")
+    site = (req.site_url or "").strip().rstrip("/") or PUBLIC_SITE_URL or str(request.base_url).rstrip("/")
+    if site and (not site.startswith(("http://", "https://")) or any(ch.isspace() for ch in site)):
+        raise HTTPException(400, "site_url 必须是合法的 http(s) 地址")
     qr_text = f"{site}/kiosk-login.html?ticket={ticket}"
     LOGIN_TICKETS[ticket] = {"status": "pending", "user": None,
                              "created": now, "confirmed_at": 0.0,
@@ -1714,10 +1858,26 @@ def login_status(ticket: str):
         return {"status": "expired"}
     if t["status"] == "confirmed" and now - t["confirmed_at"] > LOGIN_SESSION_TTL:
         return {"status": "expired"}
+    if t["status"] != "confirmed":
+        return {"status": t["status"], "user": None}
     u = t["user"]
-    return {"status": t["status"],
-            "user": {"name": u["name"], "room": u["room"], "role": u.get("role", "student")}
-                    if t["status"] == "confirmed" else None}
+    role = u.get("role", "student")
+    quota, per_class = 5, 8
+    used = 0
+    if u.get("id"):
+        row = db.conn().execute("SELECT quota, quota_per_class FROM users WHERE id=?",
+                                (u["id"],)).fetchone()
+        if row:
+            quota = int(row["quota"] or 5)
+            per_class = int(row["quota_per_class"] or 8)
+        used = db.conn().execute(
+            "SELECT COUNT(*) FROM items WHERE user_id=? "
+            "AND status IN ('active','awaiting_scan')", (u["id"],)).fetchone()[0]
+    remaining = max(0, quota - used) if role == "student" else 5
+    return {"status": "confirmed",
+            "user": {"name": u["name"], "room": u["room"], "role": role,
+                     "quota": quota, "quota_per_class": per_class,
+                     "used_classes": used, "remaining_classes": remaining}}
 
 
 @app.get("/api/v1/admin/export-rows")
@@ -1780,6 +1940,7 @@ async def kiosk_create_item(req: KioskItemReq, _: None = Depends(_pi_auth)):
     if role == "student" and fridge_locked(fridge_id):
         raise HTTPException(403, "本楼冰箱已暂停学生存入，请点「登记排队」")
     keep = req.expire_at or batch.keep_until(date.today(), storage_days())
+    enforce_quantity(role, user["id"], req.quantity)
     if role in ("manager", "admin"):
         # 宿管/超管登记的多为无主物品：挂"未认领"名下，入库后直接进待认领区
         owner = ensure_unclaimed_user()
@@ -1801,88 +1962,211 @@ async def kiosk_create_item(req: KioskItemReq, _: None = Depends(_pi_auth)):
     return d
 
 
+class KioskBatchItem(BaseModel):
+    name: str
+    category: str = "其他"
+    quantity: int = 1
+
+
+class KioskBatchReq(BaseModel):
+    items: list[KioskBatchItem]
+    fridge_id: str = "fridge-01"
+    login_ticket: str = ""
+    group_id: str = ""
+    expire_at: str = ""
+
+
+@app.post("/api/v1/kiosk/items/batch")
+async def kiosk_create_batch(req: KioskBatchReq, _: None = Depends(_pi_auth)):
+    """触控屏一次登记多类物品：共享 group_id，扫本批任意一张标签整批入库、只开锁一次。"""
+    user = _ticket_user(req.login_ticket)
+    if not user:
+        raise HTTPException(400, "请先在屏幕上扫码登录后再登记")
+    if not req.items or len(req.items) > 5:
+        raise HTTPException(400, "一次可登记 1~5 类物品")
+    role_row = db.conn().execute("SELECT role FROM users WHERE id=?", (user["id"],)).fetchone()
+    role = role_row["role"] if role_row else "student"
+    user["role"] = role
+    if role == "student":
+        _fix_building_by_fridge(user, req.fridge_id)
+    fridge_id = _building_fridge(user, req.fridge_id) if role == "student" else req.fridge_id
+    if role == "student" and fridge_locked(fridge_id):
+        raise HTTPException(403, "本楼冰箱已暂停学生存入，请点「登记排队」")
+    for idx, it in enumerate(req.items, 1):
+        if not it.name.strip():
+            raise HTTPException(400, f"第 {idx} 类物品名称不能为空")
+        enforce_quantity(role, user["id"], it.quantity)
+    keep = (req.expire_at or batch.keep_until(date.today(), storage_days())).strip()
+    try:
+        keep = datetime.strptime(keep[:10], "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(400, "存放至日期格式应为 YYYY-MM-DD")
+    gid = (req.group_id or "").strip()[:32] or uuid.uuid4().hex[:12]
+    if req.group_id:
+        # 同批次重试：先作废旧待确认行，避免额度重复占用与重复待入库
+        db.conn().execute("UPDATE items SET status='cancelled' "
+                          "WHERE group_id=? AND status='awaiting_scan'", (gid,))
+    if role in ("manager", "admin"):
+        owner = ensure_unclaimed_user()
+        actor = f"kiosk-mgr:{user['name']}"
+        will_be = "pending_claim"
+    else:
+        owner = user
+        actor = f"kiosk:{user['name']}"
+        will_be = "active"
+        enforce_quota(user["id"], role, add_classes=len(req.items))
+    created_rows = []
+    try:
+        for it in req.items:
+            cat = (it.category or "").strip() or "其他"
+            d = await new_item(it.name, cat, it.quantity, keep, fridge_id,
+                               owner["id"], actor, status="awaiting_scan",
+                               group_id=gid, auto_print=False)
+            d["category"] = cat
+            created_rows.append(d)
+    except Exception:
+        for d in created_rows:
+            db.conn().execute("UPDATE items SET status='cancelled' WHERE id=?",
+                              (d["item_id"],))
+        raise
+    out_items = []
+    for it, d in zip(req.items, created_rows):
+        out_items.append({
+            "item_id": d["item_id"], "code": d["code"], "name": it.name.strip(),
+            "category": d["category"], "quantity": it.quantity,
+            "stored_quantity": it.quantity, "total": it.quantity,
+            "keep_until": d["keep_until"], "batch_no": d["batch_no"],
+            "stored_at": d["stored_at"], "color": d["color"], "group_id": gid,
+        })
+    total_labels = sum(it.quantity for it in req.items)
+    db.log_event("kiosk_add_batch", user["openid"],
+                 f"group={gid} {len(out_items)} 类共 {total_labels} 件 编号{created_rows[0]['batch_no']} 待扫码入库")
+    return {"ok": True, "status": "awaiting_scan", "group_id": gid,
+            "items": out_items, "will_be": will_be,
+            "owner_name": owner["name"], "room": owner["room"],
+            "keep_until": keep, "batch_no": created_rows[0]["batch_no"],
+            "stored_at": created_rows[0]["stored_at"], "print": "pi"}
+
+
 @app.post("/api/v1/kiosk/items/{code}/confirm-store")
 def kiosk_confirm_store(code: str, _: None = Depends(_pi_auth)):
-    """贴好标签后扫码/输 8 位编码：5 分钟内有效，转正式入库并下发开锁。"""
-    row = dict(db.conn().execute("SELECT * FROM items WHERE code=?",
-                                 (code.strip().upper(),)).fetchone() or {})
+    """贴好标签后扫码/输 8 位编码：5 分钟内有效，整批转正式入库并只下发一次开锁。"""
+    c = db.conn()
+    row = dict(c.execute("SELECT * FROM items WHERE code=?",
+                         (code.strip().upper(),)).fetchone() or {})
     if not row:
         raise HTTPException(404, "标签编码不存在")
+    gid = (row.get("group_id") or "").strip()
     if row["status"] in ("active", "pending_claim"):
         return {"ok": True, "already": True, "code": row["code"], "name": row["name"],
                 "status": row["status"], "batch_no": row["batch_no"],
-                "keep_until": row["expire_at"]}
+                "keep_until": row["expire_at"], "group_id": gid, "count": 0}
     if row["status"] != "awaiting_scan":
         raise HTTPException(400, "该标签已作废，请重新登记")
     if fridge_locked(row["fridge_id"]):
-        owner = db.conn().execute("SELECT role FROM users WHERE id=?",
-                                  (row["user_id"],)).fetchone()
+        owner = c.execute("SELECT role FROM users WHERE id=?",
+                          (row["user_id"],)).fetchone()
         if row["user_id"] != ensure_unclaimed_user()["id"] and owner and owner["role"] == "student":
             raise HTTPException(403, "本楼冰箱已暂停学生存入，请先登记排队")
     try:
         created = datetime.strptime(str(row["created_at"])[:19], "%Y-%m-%d %H:%M:%S")
     except ValueError:
         created = datetime.now()
-    if datetime.now() - created > timedelta(minutes=AWAIT_SCAN_MINUTES):
-        db.conn().execute("UPDATE items SET status='cancelled' WHERE id=?", (row["id"],))
-        raise HTTPException(400, "登记已超时作废（超过 5 分钟），请重新登记")
+    if gid:
+        group_rows = [dict(r) for r in c.execute(
+            "SELECT * FROM items WHERE group_id=? AND status='awaiting_scan' ORDER BY id",
+            (gid,)).fetchall()]
+        if not any(g["id"] == row["id"] for g in group_rows):
+            group_rows.insert(0, row)
+    else:
+        group_rows = [row]
+    total_qty = sum(int(g.get("quantity") or 1) for g in group_rows)
+    if datetime.now() - created > timedelta(
+            seconds=await_scan_seconds(total_qty, len(group_rows))):
+        ids = [g["id"] for g in group_rows]
+        c.execute(f"UPDATE items SET status='cancelled' "
+                  f"WHERE id IN ({','.join('?' * len(ids))})", ids)
+        raise HTTPException(400, "登记已超时作废，请重新登记")
     un = ensure_unclaimed_user()
+    for g in group_rows:
+        st = "pending_claim" if g["user_id"] == un["id"] else "active"
+        c.execute("UPDATE items SET status=? WHERE id=?", (st, g["id"]))
     final = "pending_claim" if row["user_id"] == un["id"] else "active"
-    db.conn().execute("UPDATE items SET status=? WHERE id=?", (final, row["id"]))
     ts = int(time.time())
     token = sign_unlock(row["code"], ts, PI_SECRET)
-    db.conn().execute(
+    c.execute(
         "INSERT INTO unlock_commands(item_id,fridge_id,code,ts,token,actor) VALUES(?,?,?,?,?,?)",
         (row["id"], row["fridge_id"], row["code"], ts, token, "kiosk"))
     # 完成排队闭环：本人有在排的，存入成功后置 fulfilled
-    q = db.conn().execute(
+    q = c.execute(
         "SELECT id FROM queue WHERE user_id=? AND fridge_id=? "
         "AND status IN ('waiting','notified') ORDER BY id LIMIT 1",
         (row["user_id"], row["fridge_id"])).fetchone()
     if q:
-        db.conn().execute("UPDATE queue SET status='fulfilled', fulfilled_item_id=? WHERE id=?",
-                          (row["id"], q["id"]))
+        c.execute("UPDATE queue SET status='fulfilled', fulfilled_item_id=? WHERE id=?",
+                  (row["id"], q["id"]))
     db.log_event("kiosk_confirm_store", "kiosk",
-                 f"{row['code']} {row['name']} 编号{row['batch_no']} 扫码入库并开锁")
+                 f"{row['code']} {row['name']} 编号{row['batch_no']} 扫码入库并开锁"
+                 + (f"（同批 {len(group_rows)} 类）" if len(group_rows) > 1 else ""))
     return {"ok": True, "code": row["code"], "name": row["name"], "status": final,
-            "batch_no": row["batch_no"], "keep_until": row["expire_at"]}
+            "batch_no": row["batch_no"], "keep_until": row["expire_at"],
+            "group_id": gid, "count": len(group_rows),
+            "group": [{"code": g["code"], "name": g["name"],
+                       "quantity": g["quantity"]} for g in group_rows]}
 
 
 @app.post("/api/v1/kiosk/items/{code}/cancel-store")
 def kiosk_cancel_store(code: str, _: None = Depends(_pi_auth)):
-    """触控屏 30 秒未扫到标签：即时作废本次待入库登记（门从未开过，物品没进箱）。
+    """触控屏 60 秒未扫到标签：即时作废本批待入库登记（门从未开过，物品没进箱）。
     已入库/已作废的编码不动，返回当前状态。"""
-    row = db.conn().execute("SELECT * FROM items WHERE code=?",
-                            (code.strip().upper(),)).fetchone()
+    c = db.conn()
+    row = dict(c.execute("SELECT * FROM items WHERE code=?",
+                         (code.strip().upper(),)).fetchone() or {})
     if not row:
         raise HTTPException(404, "标签编码不存在")
+    gid = (row.get("group_id") or "").strip()
     if row["status"] != "awaiting_scan":
-        return {"ok": True, "already": True, "code": row["code"], "status": row["status"]}
-    db.conn().execute("UPDATE items SET status='cancelled' WHERE id=?", (row["id"],))
+        return {"ok": True, "already": True, "code": row["code"],
+                "status": row["status"], "group_id": gid, "count": 0}
+    if gid:
+        ids = [r["id"] for r in c.execute(
+            "SELECT id FROM items WHERE group_id=? AND status='awaiting_scan'",
+            (gid,)).fetchall()]
+        if row["id"] not in ids:
+            ids.append(row["id"])
+    else:
+        ids = [row["id"]]
+    for i in ids:
+        c.execute("UPDATE items SET status='cancelled' WHERE id=?", (i,))
     db.log_event("kiosk_cancel_store", "kiosk",
-                 f"{row['code']} {row['name']} 编号{row['batch_no']} 扫码超时作废")
-    return {"ok": True, "code": row["code"], "status": "cancelled"}
+                 f"{row['code']} {row['name']} 编号{row['batch_no']} 扫码超时作废"
+                 + (f"（同批 {len(ids)} 类）" if len(ids) > 1 else ""))
+    return {"ok": True, "code": row["code"], "status": "cancelled",
+            "group_id": gid, "count": len(ids)}
 
 
 class TakeoutDoneReq(BaseModel):
     code: str
     taken: bool
+    take_qty: int = 1                 # 默认取 1 件；0 表示全部取走
+    take_token: str = ""              # 同一开锁指令重复确认不重复扣件
 
 
 @app.post("/api/v1/kiosk/takeout-done")
 def kiosk_takeout_done(req: TakeoutDoneReq, _: None = Depends(_pi_auth)):
-    """触控屏取出后的确认页：taken=true 归档为已取出；false 表示继续存放，台账不动。"""
-    row = db.conn().execute("SELECT * FROM items WHERE code=?", (req.code.strip(),)).fetchone()
+    """触控屏取出确认：默认取 1 件；take_qty=0 全部取走；false 继续存放不扣件。"""
+    c = db.conn()
+    row = c.execute("SELECT * FROM items WHERE code=?", (req.code.strip(),)).fetchone()
     if not row:
         raise HTTPException(404, "标签编码不存在")
     if row["status"] not in ("active", "pending_claim"):
-        return {"ok": True, "status": row["status"]}
+        return {"ok": True, "status": row["status"], "already": True}
     if req.taken:
-        db.conn().execute("UPDATE items SET status='taken_out' WHERE id=?", (row["id"],))
-        db.log_event("kiosk_takeout_done", "kiosk", f"{row['code']} {row['name']} 确认已取出")
-        return {"ok": True, "status": "taken_out"}
+        return take_from_item(c, row, "kiosk", req.take_qty or 0,
+                              "all" if req.take_qty == 0 else "one", req.take_token)
     db.log_event("kiosk_keep_storing", "kiosk", f"{row['code']} {row['name']} 继续存放")
-    return {"ok": True, "status": row["status"]}
+    return {"ok": True, "status": row["status"], "quantity": row["quantity"],
+            "stored_quantity": row["stored_quantity"], "taken_qty": 0}
 
 
 @app.get("/api/v1/kiosk/my-items")
@@ -1925,7 +2209,8 @@ def kiosk_unlock(req: KioskUnlockReq, _: None = Depends(_pi_auth)):
     db.log_event("kiosk_unlock", "kiosk",
                  f"{row['code']} {row['name']}" + ("（待认领）" if row["status"] == "pending_claim" else ""))
     return {"ok": True, "code": row["code"], "name": row["name"],
-            "status": row["status"]}
+            "status": row["status"], "quantity": row["quantity"],
+            "stored_quantity": row["stored_quantity"]}
 
 
 # ---------- 触控屏：满柜排队 / 呼叫宿管 / 状态 ----------
@@ -2293,6 +2578,7 @@ class OfflineItem(BaseModel):
     keep_until: str = ""
     expire_at: str = ""        # 兼容旧版离线队列
     quantity: int = 1
+    group_id: str = ""
     fridge_id: str = "fridge-01"
     stored_at: str = ""
     batch_no: int | None = None
@@ -2330,10 +2616,13 @@ def pi_offline_items(req: OfflineItemsReq, _: None = Depends(_pi_auth)):
         if c.execute("SELECT id FROM items WHERE code=?", (code,)).fetchone():
             skipped.append(code)
             continue
-        c.execute("INSERT INTO items(code,user_id,fridge_id,name,category,quantity,expire_at,"
-                  "status,stored_at,batch_no) VALUES(?,?,?,?,?,?,?,'pending_claim',?,?)",
+        qty = max(1, it.quantity)
+        c.execute("INSERT INTO items(code,user_id,fridge_id,name,category,quantity,"
+                  "stored_quantity,group_id,expire_at,status,stored_at,batch_no) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,'pending_claim',?,?)",
                   (code, owner["id"], it.fridge_id, it.name.strip(), it.category,
-                   max(1, it.quantity), keep, stored, batch.batch_no(stored)))
+                   qty, qty, (it.group_id or "").strip()[:32], keep, stored,
+                   batch.batch_no(stored)))
         created.append(code)
         db.log_event("offline_item_sync", "kiosk",
                      f"{code} {it.name} 断网登记补录进待认领区")
@@ -2464,11 +2753,11 @@ def export_items_csv(status: str = "all", building: str = "",
     items = volume.attach(colors.decorate(rows(sql, args), WARN_DAYS))
     buf = io.StringIO()
     w = _csv.writer(buf)
-    w.writerow(["编码", "编号", "物品名", "类别", "数量", "主人", "寝室", "楼宇", "冰箱",
+    w.writerow(["编码", "编号", "物品名", "类别", "存入件数", "剩余件数", "主人", "寝室", "楼宇", "冰箱",
                 "存放日期", "存放至", "状态", "紧急度", "估算体积(L)", "登记时间"])
     for it in items:
         w.writerow([it["code"], it.get("batch_no") or "", it["name"], it["category"],
-                    it["quantity"],
+                    it.get("stored_quantity") or it["quantity"], it["quantity"],
                     it["owner_name"], it["owner_room"], it.get("owner_building") or "未分楼",
                     it["fridge_id"], it.get("stored_at") or it["created_at"][:10],
                     it["expire_at"], st_label.get(it["status"], it["status"]),

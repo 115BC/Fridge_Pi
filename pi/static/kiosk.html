@@ -29,7 +29,7 @@
   .codes { color: #555; font-size: 14px; margin-top: 6px; }
   .guess { font-size: 16px; margin: 10px 0; }
   .guess b { color: #1677ff; }
-  #name, #qName { width: 100%; font-size: 20px; padding: 12px;
+  #name, #qName, .item-name { width: 100%; font-size: 20px; padding: 12px;
                border: 1px solid #ddd; border-radius: 10px; margin-bottom: 10px; }
   .cats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
   .cats button { background: #eef1f5; color: #333; font-size: 16px; padding: 12px 4px; }
@@ -37,6 +37,25 @@
   .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
   .chips button { background: #fff7e6; border: 1px solid #ffd591; color: #874d00;
                   font-size: 16px; padding: 8px 14px; border-radius: 999px; }
+  .notice { background: #fff7e6; border: 1px solid #ffd591; color: #874d00;
+            border-radius: 10px; padding: 12px 14px; font-size: 17px; line-height: 1.5;
+            margin-bottom: 12px; }
+  .notice div + div { margin-top: 4px; }
+  .stepper-row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px;
+                 flex-wrap: wrap; }
+  .step-label { font-size: 18px; font-weight: 600; }
+  .step-btn { background: #eef1f5; color: #333; font-size: 22px; padding: 6px 18px;
+              border-radius: 10px; min-width: 52px; }
+  .step-btn:disabled { opacity: .35; }
+  .step-val { font-size: 24px; font-weight: 700; min-width: 34px; text-align: center; }
+  .store-card { border: 1px solid #e5e7eb; border-radius: 10px; padding: 12px;
+                margin-bottom: 10px; background: #fafbfc; }
+  .store-card.active { border-color: #1677ff; box-shadow: 0 0 0 1px #1677ff; }
+  .store-head { font-size: 17px; font-weight: 600; margin-bottom: 6px; }
+  .store-card .cats { grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 8px; }
+  .store-card .cats button { font-size: 14px; padding: 9px 2px; }
+  .store-card .chips { gap: 6px; margin-bottom: 8px; }
+  .store-card .chips button { font-size: 14px; padding: 6px 10px; }
   .msg { text-align: center; font-size: 16px; margin-top: 8px; min-height: 24px; }
   .hidden { display: none !important; }
   .muted { color: #666; font-size: 14px; }
@@ -125,17 +144,26 @@
     <button class="grey" onclick="screenLogout()">退出</button>
   </div>
   <div class="muted" id="storeUser" style="text-align:right;margin-bottom:8px"></div>
+  <div class="notice" id="storeNotice">
+    <div>有几样物品就需要打印几个标签，所有物品上都需要贴标签，「无标签物品」会被清除。</div>
+    <div>请同学们自己的一组物品都套好袋子，再贴标签存入。</div>
+  </div>
   <div class="card">
-    <input id="name" placeholder="物品名称（点下方常用词，或键盘输入）" maxlength="30">
-    <div class="cats" id="cats"></div>
-    <div class="chips" id="chips"></div>
+    <div class="stepper-row">
+      <span class="step-label">存入种类数</span>
+      <button class="grey step-btn" id="clsMinus">−</button>
+      <span class="step-val" id="clsVal">1</span>
+      <button class="grey step-btn" id="clsPlus">+</button>
+      <span class="muted" id="quotaHint"></span>
+    </div>
+    <div id="storeCards"></div>
     <div class="muted" id="keepHint"></div>
-    <button id="saveBtn" class="big green" style="margin-top:12px">确认存入（打印标签）</button>
+    <button id="saveBtn" class="big green" style="margin-top:12px">确认存入并打印 1 张标签</button>
   </div>
   <div class="msg" id="storeMsg"></div>
 </div>
 
-<!-- 存入屏：第 2 步 标签对准摄像头自动识别 → 入库开锁（30 秒未识别取消登记） -->
+<!-- 存入屏：第 2 步 标签对准摄像头自动识别 → 入库开锁（限时按品类/件数动态计算） -->
 <div id="scr-confirm_store" class="hidden">
   <div class="topbar">
     <button class="grey" onclick="abortConfirmStore()">← 返回</button>
@@ -145,8 +173,9 @@
   <div class="card">
     <div class="guess" style="margin-top:0">标签已打印：<b id="csName"></b></div>
     <div class="codedisplay" id="csCode">--------</div>
+    <div class="muted" id="csItems" style="text-align:center;margin-bottom:6px"></div>
     <div class="muted" id="csMeta" style="text-align:center"></div>
-    <div class="muted" style="margin-top:10px">请把标签贴在物品上，将二维码对准摄像头自动识别（距离 25~40cm，避免反光）。<span id="csTimeoutHint">30 秒未识别将取消本次登记并返回首页。</span></div>
+    <div class="muted" style="margin-top:10px">请把标签贴在物品上，将二维码对准摄像头自动识别（距离 25~40cm，避免反光）。<span id="csTimeoutHint">扫描本批任意一张标签即可整批入库并开锁；本批限时按类别和件数自动计算。</span></div>
     <img id="live3" alt="实时取景">
     <button class="previewToggle big grey" style="margin-top:8px">关闭实时预览</button>
   </div>
@@ -230,8 +259,16 @@
     <div id="cfmTitle" style="font-size:30px;font-weight:600;margin:16px 0"></div>
     <div class="muted" id="cfmCount"></div>
     <div style="display:flex;gap:16px;margin-top:36px">
-      <button class="big green" style="flex:1" onclick="finishConfirm(true)">已取出</button>
+      <button class="big green" style="flex:1" onclick="chooseTake()">已取出</button>
       <button class="big blue" style="flex:1" onclick="finishConfirm(false)">继续存放</button>
+    </div>
+  </div>
+  <div class="card hidden" id="cfmQtyCard">
+    <div class="guess" style="font-size:22px" id="cfmQtyTitle">这一类有多件，本次取几件？</div>
+    <div style="display:flex;gap:16px;margin-top:16px">
+      <button class="big green" style="flex:1" onclick="finishConfirm(true, '', 1)">取 1 件</button>
+      <button class="big blue" style="flex:1" onclick="finishConfirm(true, '', 0)">全部取走</button>
+      <button class="big grey" style="flex:1" onclick="hideCfmQty()">返回</button>
     </div>
   </div>
   <div class="card hidden" id="cfmRetryCard">
@@ -437,7 +474,24 @@ async function enterStore() {
   } finally { enterBusy = false; }
 }
 
-/* ---------- 存入屏：物品名 / 分类（体积由后端按类别估算） ---------- */
+/* ---------- 存入屏：多类/多件登记（体积由后端按类别估算） ---------- */
+let storeItems = [{ name: "", category: "其他", quantity: 1 }];
+let storeActiveIdx = 0, storeMaxClasses = 5, storeMaxQty = 8, storeLimitReason = "";
+
+function storeLimits() {
+  let maxC = 5, maxQ = 8;
+  if (!offlineMode && session) {
+    const role = session.role || "student";
+    if (role === "student") {
+      const per = Number(session.quota_per_class);
+      if (Number.isFinite(per) && per >= 1) maxQ = per;
+      const rem = Number(session.remaining_classes);
+      if (Number.isFinite(rem)) maxC = Math.max(1, Math.min(5, rem));
+    }
+  }
+  return { maxC, maxQ };
+}
+
 function openStore() {
   show("store");
   document.getElementById("storeUser").textContent = offlineMode
@@ -447,7 +501,23 @@ function openStore() {
   const keep = addDays(fridge.today || todayISO(), days);
   document.getElementById("keepHint").textContent =
     `存放至 ${keep}（默认 ${days} 天，宿管可调整）· 今日批次 ${fridge.batch_no || "-"}`;
-  renderStoreCats();
+  const lim = storeLimits();
+  storeMaxClasses = lim.maxC;
+  storeMaxQty = lim.maxQ;
+  const role = session && (session.role || "student");
+  if (offlineMode || !session) {
+    storeLimitReason = `单次最多 5 类 · 每类最多 ${storeMaxQty} 件`;
+  } else if (role === "student") {
+    const left = session.remaining_classes;
+    storeLimitReason = `最多 ${session.quota || 5} 类`
+      + (left !== undefined ? `（剩余 ${left} 类）` : "")
+      + ` · 每类最多 ${storeMaxQty} 件`;
+  } else {
+    storeLimitReason = `单次最多 5 类 · 每类最多 ${storeMaxQty} 件`;
+  }
+  storeItems = [{ name: "", category: "其他", quantity: 1 }];
+  storeActiveIdx = 0;
+  renderStoreCards();
   setMsg("storeMsg", "", true);
 }
 
@@ -483,55 +553,240 @@ function renderChipsInto(chipBox, cat) {
 function markSel(catBox) {
   [...catBox.children].forEach(b => b.classList.toggle("sel", b.dataset.cat === ui.category));
 }
-function renderStoreCats() {
-  const catBox = document.getElementById("cats"), chipBox = document.getElementById("chips");
-  ui.chipTarget = document.getElementById("name");
-  renderCatsInto(catBox, chipBox, c => {
-    ui.category = c; markSel(catBox); renderChipsInto(chipBox, c);
+
+function renderStoreCards() {
+  const box = document.getElementById("storeCards");
+  box.innerHTML = "";
+  storeItems.forEach((item, idx) => {
+    item.quantity = Math.max(1, Math.min(Number(item.quantity) || 1, storeMaxQty));
+    const card = document.createElement("div");
+    card.className = "store-card" + (idx === storeActiveIdx ? " active" : "");
+    card.dataset.idx = String(idx);
+    const head = document.createElement("div");
+    head.className = "store-head";
+    head.textContent = `第 ${idx + 1} 类`;
+    card.appendChild(head);
+
+    const input = document.createElement("input");
+    input.className = "item-name";
+    input.maxLength = 30;
+    input.placeholder = "物品名称（点下方常用词，或键盘输入）";
+    input.value = item.name || "";
+    input.oninput = () => { item.name = input.value; };
+    input.onfocus = () => { storeActiveIdx = idx; highlightStoreCard(); };
+    card.appendChild(input);
+
+    const catBox = document.createElement("div");
+    catBox.className = "cats";
+    const chipBox = document.createElement("div");
+    chipBox.className = "chips";
+    const fillChips = cat => {
+      chipBox.innerHTML = "";
+      (QUICK[cat] || []).forEach(w => {
+        const b = document.createElement("button");
+        b.textContent = w;
+        b.onclick = () => {
+          input.value = w; item.name = w;
+          storeActiveIdx = idx; highlightStoreCard();
+        };
+        chipBox.appendChild(b);
+      });
+    };
+    CATS.forEach(c => {
+      const b = document.createElement("button");
+      b.textContent = c;
+      b.dataset.cat = c;
+      b.classList.toggle("sel", item.category === c);
+      b.onclick = () => {
+        item.category = c;
+        [...catBox.children].forEach(x => x.classList.toggle("sel", x.dataset.cat === c));
+        fillChips(c);
+        storeActiveIdx = idx; highlightStoreCard();
+      };
+      catBox.appendChild(b);
+    });
+    fillChips(item.category || "其他");
+    card.appendChild(catBox);
+    card.appendChild(chipBox);
+
+    const qtyRow = document.createElement("div");
+    qtyRow.className = "stepper-row";
+    const qLabel = document.createElement("span");
+    qLabel.className = "step-label";
+    qLabel.textContent = "件数";
+    const minus = document.createElement("button");
+    minus.className = "grey step-btn qty-minus";
+    minus.textContent = "−";
+    const qtyVal = document.createElement("span");
+    qtyVal.className = "step-val qty-val";
+    qtyVal.textContent = String(item.quantity);
+    const plus = document.createElement("button");
+    plus.className = "grey step-btn qty-plus";
+    plus.textContent = "+";
+    const qHint = document.createElement("span");
+    qHint.className = "muted";
+    qHint.textContent = `最多 ${storeMaxQty} 件，每件打印 1 张标签`;
+    minus.onclick = () => {
+      item.quantity = Math.max(1, item.quantity - 1);
+      storeActiveIdx = idx; highlightStoreCard(); updateStoreSummary();
+    };
+    plus.onclick = () => {
+      item.quantity = Math.min(storeMaxQty, item.quantity + 1);
+      storeActiveIdx = idx; highlightStoreCard(); updateStoreSummary();
+    };
+    qtyRow.append(qLabel, minus, qtyVal, plus, qHint);
+    card.appendChild(qtyRow);
+    box.appendChild(card);
   });
-  markSel(catBox);
+  updateStoreSummary();
 }
+
+function highlightStoreCard() {
+  [...document.querySelectorAll("#storeCards .store-card")].forEach((c, i) => {
+    c.classList.toggle("active", i === storeActiveIdx);
+  });
+}
+
+function updateStoreSummary() {
+  if (storeItems.length > storeMaxClasses) storeItems = storeItems.slice(0, storeMaxClasses);
+  if (!storeItems.length) storeItems.push({ name: "", category: "其他", quantity: 1 });
+  if (storeActiveIdx >= storeItems.length) storeActiveIdx = storeItems.length - 1;
+  document.getElementById("clsVal").textContent = String(storeItems.length);
+  document.getElementById("clsMinus").disabled = storeItems.length <= 1;
+  document.getElementById("clsPlus").disabled = storeItems.length >= storeMaxClasses;
+  document.getElementById("quotaHint").textContent = storeLimitReason;
+  const total = storeItems.reduce((s, it) => s + (Number(it.quantity) || 1), 0);
+  if (!saveBusy) document.getElementById("saveBtn").textContent = `确认存入并打印 ${total} 张标签`;
+  [...document.querySelectorAll("#storeCards .store-card")].forEach((card, idx) => {
+    const it = storeItems[idx];
+    if (!it) return;
+    const v = card.querySelector(".qty-val");
+    if (v) v.textContent = String(it.quantity);
+    const minus = card.querySelector(".qty-minus");
+    if (minus) minus.disabled = it.quantity <= 1;
+    const plus = card.querySelector(".qty-plus");
+    if (plus) plus.disabled = it.quantity >= storeMaxQty;
+  });
+}
+
+function setStoreClassCount(n) {
+  if (saveBusy) return;
+  n = Math.max(1, Math.min(Number(n) || 1, storeMaxClasses));
+  while (storeItems.length < n) storeItems.push({ name: "", category: "其他", quantity: 1 });
+  if (storeItems.length > n) storeItems = storeItems.slice(0, n);
+  if (storeActiveIdx >= storeItems.length) storeActiveIdx = storeItems.length - 1;
+  renderStoreCards();
+}
+document.getElementById("clsMinus").onclick = () => setStoreClassCount(storeItems.length - 1);
+document.getElementById("clsPlus").onclick = () => setStoreClassCount(storeItems.length + 1);
 
 let saveBusy = false;
 document.getElementById("saveBtn").onclick = async () => {
-  if (saveBusy) return;              // 连点会登记出两件、打两张标签
+  if (saveBusy) return;              // 连点会登记出两批、打两套标签
   saveBusy = true;
+  const btn = document.getElementById("saveBtn");
+  let progressTimer = null;
   try {
     await refreshNet();               // 以点击那一刻的网络状态为准
     if (!netOnline) offlineMode = true;
     if (!offlineMode && !session) { show("login"); startLogin(); return; }
-    const name = document.getElementById("name").value.trim();
-    if (!name) { setMsg("storeMsg", "请填写物品名称", false); return; }
-    setMsg("storeMsg", "登记中：生成编码、打印标签…", true);
+    const items = storeItems.map(it => ({
+      name: (it.name || "").trim(),
+      category: it.category || "其他",
+      quantity: Number(it.quantity) || 1,
+    }));
+    if (items.length < 1 || items.length > storeMaxClasses) {
+      setMsg("storeMsg", `一次可登记 1~${storeMaxClasses} 类物品`, false); return;
+    }
+    for (let i = 0; i < items.length; i++) {
+      if (!items[i].name) { setMsg("storeMsg", `请填写第 ${i + 1} 类物品名称`, false); return; }
+      if (items[i].quantity < 1 || items[i].quantity > storeMaxQty) {
+        setMsg("storeMsg", `第 ${i + 1} 类件数需在 1~${storeMaxQty} 之间`, false); return;
+      }
+    }
+    const totalLabels = items.reduce((s, it) => s + it.quantity, 0);
+    btn.disabled = true;
+    setMsg("storeMsg", `正在打印第 1/${totalLabels} 张标签…`, true);
+    progressTimer = setInterval(async () => {
+      try {
+        const p = await (await fetch("/api/print_progress")).json();
+        if (p && p.total && !p.done) {
+          const cur = Math.max(1, Math.min(p.current || 1, p.total));
+          setMsg("storeMsg", `正在打印第 ${cur}/${p.total} 张标签…`, true);
+        }
+      } catch (e) {}
+    }, 400);
     const d = offlineMode
-      ? await post("/api/offline_item", { name, category: ui.category, quantity: 1 })
-      : await post("/api/register_item", { name, category: ui.category,
-          quantity: 1, login_ticket: loginTicket });
-    document.getElementById("name").value = "";
+      ? await post("/api/offline_item", { items })
+      : await post("/api/register_item", { items, login_ticket: loginTicket });
+    clearInterval(progressTimer); progressTimer = null;
+    storeItems = [{ name: "", category: "其他", quantity: 1 }];
+    storeActiveIdx = 0;
+    renderStoreCards();
     openConfirmStore(d);
-  } catch (e) { setMsg("storeMsg", "登记失败：" + e.message, false); }
-  finally { saveBusy = false; }
+  } catch (e) {
+    setMsg("storeMsg", "登记失败：" + e.message, false);
+  } finally {
+    if (progressTimer) clearInterval(progressTimer);
+    saveBusy = false;
+    btn.disabled = false;
+    updateStoreSummary();
+  }
 };
 
-/* ---------- 存入第 2 步：标签对准摄像头自动识别 → 入库并开锁 ---------- */
+/* ---------- 存入第 2 步：标签对准摄像头自动识别 → 整批入库并开锁 ---------- */
 let csBusy = false, csItem = null;
+function storeRespItems(d) {
+  if (Array.isArray(d.items) && d.items.length) return d.items;
+  if (d.code) return [{ code: d.code, name: d.name || "", quantity: d.quantity || 1,
+                        keep_until: d.keep_until, batch_no: d.batch_no, print: d.print }];
+  return [];
+}
+function storeScanTimeoutMs(items) {
+  const classes = Math.max(1, items.length);
+  const total = Math.max(1, items.reduce((s, it) => s + (Math.max(1, Number(it.quantity) || 1)), 0));
+  return (60 + (total - 1) * 15 + (classes - 1) * 60) * 1000;
+}
+function fmtScanTimeout(ms) {
+  const s = Math.max(1, Math.ceil(ms / 1000));
+  if (s < 60) return `${s} 秒`;
+  const m = Math.floor(s / 60), r = s % 60;
+  return r ? `${m} 分 ${r} 秒` : `${m} 分钟`;
+}
 function openConfirmStore(d) {
   csItem = d;
+  const items = storeRespItems(d);
+  const first = items[0] || {};
+  if (!d.code) d.code = first.code || "";
+  if (!d.keep_until) d.keep_until = first.keep_until || "";
+  if (!d.batch_no) d.batch_no = first.batch_no || "";
+  const totalLabels = items.reduce((s, it) => s + (Number(it.quantity) || 1), 0);
   show("confirm_store");
   document.getElementById("csCode").textContent = d.code || "--------";
-  document.getElementById("csName").textContent = d.name || "";
+  document.getElementById("csName").textContent = items.map(it =>
+    `${it.name || ""}${(Number(it.quantity) || 1) > 1 ? " ×" + (Number(it.quantity) || 1) : ""}`
+  ).join("、") || d.name || "";
+  document.getElementById("csItems").textContent = items.map(it =>
+    `${it.name || ""}${(Number(it.quantity) || 1) > 1 ? " ×" + (Number(it.quantity) || 1) : ""}`
+    + `（编码 ${it.code || "-"}）`
+  ).join(" · ");
   document.getElementById("csMeta").textContent =
-    `标签号 ${labelNo(d.keep_until)} · 存放至 ${d.keep_until || "-"} · 批次 ${d.batch_no || "-"}`;
-  const warn = d.print === "failed" ? "标签打印失败，请把编号抄下来贴到物品上；" : "";
+    `标签号 ${labelNo(d.keep_until)} · 存放至 ${d.keep_until || "-"} · 批次 ${d.batch_no || "-"}`
+    + (items.length > 1 ? ` · 共 ${items.length} 类 ${totalLabels} 张标签` : ` · 共 ${totalLabels} 张标签`);
+  const anyFailed = d.print === "failed" || items.some(it => it.print === "failed");
+  const warn = anyFailed ? "标签打印失败，请把编号抄下来贴到物品上；" : "";
+  const scanMs = storeScanTimeoutMs(items);
+  const scanText = fmtScanTimeout(scanMs);
+  const batchText = `本批 ${items.length} 类共 ${totalLabels} 件，限时 ${scanText}`;
   document.getElementById("csTimeoutHint").textContent = d.offline
-    ? "45 秒未识别返回首页（离线登记保留，不会取消）。"
-    : "45 秒未识别将取消本次登记并返回首页。";
+    ? `${batchText}；超时返回首页（离线登记保留，不会取消）。`
+    : `${batchText}；扫描本批任意一张标签即可整批入库并开锁。`;
   setMsg("csMsg", warn + "正在启动摄像头…", true);
   // 先等预览就绪再开扫，避免首帧没出来就退回慢速静拍（冷启动会拖到 20 秒一帧）
   startPreview().then(() => {
     if (csItem !== d || scr !== "confirm_store") return;
-    setMsg("csMsg", warn + "请把标签贴好，二维码对准摄像头自动入库", true);
-    autoScan("store");
+    setMsg("csMsg", warn + "请把标签贴好，扫描本批任意一张标签即可整批入库并开锁", true);
+    autoScan("store", scanMs);
   });
 }
 function abortConfirmStore() {
@@ -552,11 +807,12 @@ async function confirmStoreWith(code) {
   setMsg("csMsg", "已识别标签 " + code + "，正在确认入库并开锁…", true);
   try {
     const d = await post("/api/confirm_store", { code });
+    const extra = (d.count || 0) > 1 ? `（整批 ${d.count} 类已入库）` : "";
     if (d.offline) {
-      setMsg("csMsg", "已入库（离线登记，联网后自动补录）· 已开锁，请放入物品并关严箱门", true);
+      setMsg("csMsg", "已入库" + extra + "（离线登记，联网后自动补录）· 已开锁，请放入物品并关严箱门", true);
     } else {
       await waitUnlock(code, "csMsg",
-        `已入库：标签号 ${labelNo(d.keep_until)} · 存放至 ${d.keep_until || "-"} · 已开锁，请放入物品并关严箱门`,
+        `已入库${extra}：标签号 ${labelNo(d.keep_until)} · 存放至 ${d.keep_until || "-"} · 已开锁，请放入物品并关严箱门`,
         sentAt);
     }
     if (!offlineMode) { session = null; loginTicket = ""; }   // 登记完成立即登出，防止下一人冒用身份
@@ -572,18 +828,18 @@ async function confirmStoreWith(code) {
   }
 }
 
-/* ---------- 持续识别：进入扫码屏即自动抓帧，45 秒未识别回首页 ---------- */
-const SCAN_TIMEOUT_MS = 45000;
+/* ---------- 持续识别：进入扫码屏即自动抓帧；存入按批次限时，取出固定 60 秒 ---------- */
+const TAKE_SCAN_TIMEOUT_MS = 60000;
 let scanCtl = null;
 function stopAutoScan() {
   if (scanCtl) { scanCtl.stop = true; scanCtl = null; }
 }
-async function autoScan(kind) {
+async function autoScan(kind, timeoutMs) {
   stopAutoScan();
   const ctl = { stop: false, acting: false, holdUntil: 0 };
   scanCtl = ctl;
   const msgId = kind === "store" ? "csMsg" : "takeMsg";
-  const deadline = Date.now() + SCAN_TIMEOUT_MS;
+  const deadline = Date.now() + (Number(timeoutMs) || TAKE_SCAN_TIMEOUT_MS);
   const hint = kind === "store"
     ? "标签二维码对准摄像头自动入库"
     : "标签二维码对准摄像头自动开锁";
@@ -624,7 +880,7 @@ async function autoScan(kind) {
   clearInterval(ticker);
   if (scanCtl === ctl) scanCtl = null;
   if (ctl.stop || done) return;
-  // 30 秒未识别：入库删除本次登记并登出回首页；取出直接回首页
+  // 60 秒未识别：入库删除本次登记并登出回首页；取出直接回首页
   if (kind === "store") { cancelPendingStore(); goStandby(); }
   else goHome();
 }
@@ -671,16 +927,17 @@ async function unlockByCode(code, msgId, doneMsg, busyGuard) {
   const sentAt = Date.now() / 1000;
   // 开锁指令一旦被后端接受就进入确认页；门锁回执/门磁事件在确认页里继续判定，
   // 不再让 waitUnlock 挡住「已取出/继续存放」弹窗。
-  let name = "";
+  let name = "", qty = 1;
   try {
     const d = await post("/api/unlock_code", { code });
     name = d.name || "";
+    qty = Math.max(1, Number(d.quantity) || 1);
   } catch (e) {
     setMsg(msgId, "开锁失败：" + e.message, false);
-    busyGuard.v = false; return { sent: false, name: "", sentAt };
+    busyGuard.v = false; return { sent: false, name: "", qty: 1, sentAt };
   }
   busyGuard.v = false;
-  return { sent: true, name, sentAt };
+  return { sent: true, name, qty, sentAt };
 }
 
 /* 开锁指令已发出但没等到门锁回执：给明确的结果页，不让识别循环重复发指令 */
@@ -704,7 +961,7 @@ async function retryTake() {
   hideTakeFail();
   takeBusy.v = true;
   const r = await unlockByCode(code, "takeMsg", "已开锁，请取出物品并随手关严箱门", takeBusy);
-  if (r.sent) { hideTakeFail(); showConfirm(code, r.name, r.sentAt); return; }
+  if (r.sent) { hideTakeFail(); showConfirm(code, r.name, r.sentAt, r.qty); return; }
   showTakeFail(code, "开锁请求没有送达（可能是网络问题），请重试或呼叫宿管。");
 }
 
@@ -803,7 +1060,7 @@ async function renderMyItems() {
         if (takeBusy.v) return;
         takeBusy.v = true;
         const r = await unlockByCode(it.code, "takeMsg", "已开锁，请取出物品并随手关严箱门", takeBusy);
-        if (r.sent) showConfirm(it.code, it.name || r.name, r.sentAt);
+        if (r.sent) showConfirm(it.code, it.name || r.name, r.sentAt, r.qty);
         else showTakeFail(it.code, "开锁请求没有送达，请重试或呼叫宿管。");
       };
       list.appendChild(b);
@@ -817,7 +1074,7 @@ async function takeWithCode(code) {
   takeBusy.v = true;
   setMsg("takeMsg", "已识别标签 " + code + "，正在开锁…", true);
   const r = await unlockByCode(code, "takeMsg", "已开锁，请取出物品并随手关严箱门", takeBusy);
-  if (r.sent) { hideTakeFail(); showConfirm(code, r.name, r.sentAt); return true; }
+  if (r.sent) { hideTakeFail(); showConfirm(code, r.name, r.sentAt, r.qty); return true; }
   showTakeFail(code, "开锁请求没有送达，请重试或呼叫宿管。");
   return false;
 }
@@ -825,7 +1082,7 @@ async function takeWithCode(code) {
 /* ---------- 取出结果确认页：有反馈线按真实开合门判定；无反馈线退回 60 秒倒计时 ---------- */
 let confirmTimer = null, confirmLeft = 0, confirmCode = "", cfmPoll = null, cfmWaited = 0;
 let confirmGen = 0, confirmSentAt = 0, unlockDone = false, cfmBusy = false;
-let cfmClosed = false, cfmCloseLeft = 0, cfmCloseTimer = null;
+let cfmClosed = false, cfmCloseLeft = 0, cfmCloseTimer = null, confirmQty = 1;
 function legacyCfmTimer() {
   tickCfm();
   confirmTimer = setInterval(() => {
@@ -833,14 +1090,16 @@ function legacyCfmTimer() {
     if (confirmLeft <= 0) finishConfirm(true);
   }, 1000);
 }
-function showConfirm(code, name, sentAt) {
+function showConfirm(code, name, sentAt, qty) {
   confirmGen++;
   confirmCode = code; confirmLeft = 60; cfmWaited = 0;
   confirmSentAt = sentAt || Date.now() / 1000;
+  confirmQty = Math.max(1, Number(qty) || 1);
   unlockDone = false;
-  hideCfmRetry();
+  hideCfmRetry(); hideCfmQty();
   show("confirm");
-  document.getElementById("cfmTitle").textContent = name ? `「${name}」 ${code}` : `编码 ${code}`;
+  document.getElementById("cfmTitle").textContent =
+    (name ? `「${name}」 ${code}` : `编码 ${code}`) + (confirmQty > 1 ? ` · 剩 ${confirmQty} 件` : "");
   clearInterval(confirmTimer); clearInterval(cfmPoll); clearInterval(cfmCloseTimer);
   confirmTimer = null; cfmPoll = null; cfmCloseTimer = null;
   cfmClosed = false; cfmCloseLeft = 0;
@@ -881,7 +1140,7 @@ function abortConfirm() {
   clearInterval(confirmTimer); clearInterval(cfmPoll); clearInterval(cfmCloseTimer);
   confirmTimer = null; cfmPoll = null; cfmCloseTimer = null;
   cfmClosed = false; cfmCloseLeft = 0; confirmCode = "";
-  hideCfmRetry();
+  hideCfmRetry(); hideCfmQty();
 }
 async function tickCfmDoor() {
   if (cfmBusy) return;
@@ -936,16 +1195,35 @@ function tickCfmClosed() {
     `已检测到箱门关好，${cfmCloseLeft} 秒后自动按"已取出"完成登记（点下方按钮可立即完成）`;
   cfmCloseLeft--;
 }
-async function finishConfirm(taken, msg) {
+function hideCfmQty() {
+  document.getElementById("cfmQtyCard").classList.add("hidden");
+}
+function chooseTake() {
+  if (!confirmCode) return;
+  if (confirmQty <= 1) return finishConfirm(true, "", 1);
+  document.getElementById("cfmQtyTitle").textContent =
+    `这一类还剩 ${confirmQty} 件，本次取几件？`;
+  document.getElementById("cfmQtyCard").classList.remove("hidden");
+}
+async function finishConfirm(taken, msg, takeQty) {
   if (!confirmCode) return;
   confirmGen++;
   clearInterval(confirmTimer); clearInterval(cfmPoll); clearInterval(cfmCloseTimer);
   confirmTimer = null; cfmPoll = null; cfmCloseTimer = null;
   cfmClosed = false; cfmCloseLeft = 0;
   const code = confirmCode; confirmCode = "";
-  hideCfmRetry();
-  try { await post("/api/takeout_confirm", { code, taken }); } catch (e) {}
-  setMsg("takeMsg", msg || (taken ? "已登记取出，台账归档" : "好的，物品继续在库"), true);
+  const qty = taken ? (takeQty === 0 ? 0 : (Number(takeQty) || 1)) : 1;
+  const token = `${confirmSentAt}-${code}`;
+  hideCfmRetry(); hideCfmQty();
+  try {
+    await post("/api/takeout_confirm", {
+      code, taken, take_qty: qty, take_token: token
+    });
+  } catch (e) {}
+  const doneMsg = msg || (taken
+    ? (qty === 0 ? `已登记全部取走（${confirmQty} 件）` : "已登记取出 1 件")
+    : "好的，物品继续在库");
+  setMsg("takeMsg", doneMsg, true);
   goHome();
 }
 
@@ -1005,6 +1283,7 @@ document.querySelectorAll("img.managerQr").forEach(img => {
     const t = img.parentNode.querySelector(".qrtext");
     if (t) t.textContent = "管理入口未配置";
   });
+  img.src = "/api/manager_qr.png?r=" + Date.now();
 });
 
 /* 初始进入主页（不占用摄像头） */

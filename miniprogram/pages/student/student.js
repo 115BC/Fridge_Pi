@@ -163,13 +163,26 @@ Page({
 
   // 自我管理：取出登记 + 改名（存放至仅超管可改）
   markTaken(e) {
-    const { id, name } = e.currentTarget.dataset
-    wx.showModal({
-      title: '取出登记', content: `确认「${name}」已取出？台账将归档这条记录。`,
-      success: r => r.confirm && (this.askSub(), api.post(`/api/v1/items/${id}/action`, { action: 'taken' })).then(() => {
+    const { id, name, qty } = e.currentTarget.dataset
+    const remain = Number(qty || 1)
+    const submit = value => {
+      this.askSub()
+      api.post(`/api/v1/items/${id}/action`, { action: 'taken', value }).then(() => {
         wx.showToast({ title: '已登记取出', icon: 'success' })
         this.loadMine()
       }).catch(() => wx.showToast({ title: '操作失败', icon: 'none' }))
+    }
+    if (remain <= 1) return submit('one')
+    wx.showModal({
+      title: '取出件数', editable: true,
+      placeholderText: `剩余 ${remain} 件，输入件数，0=全部取走`,
+      success: r => {
+        if (!r.confirm) return
+        const n = parseInt(r.content, 10)
+        if (!Number.isInteger(n) || n < 0 || n > remain)
+          return wx.showToast({ title: `件数需为 0~${remain}`, icon: 'none' })
+        submit(n === 0 ? 'all' : String(n))
+      }
     })
   },
   renameItem(e) {

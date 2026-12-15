@@ -2,6 +2,7 @@
 运行前提: server(8001) 与 pi(8000) 已按方案B配置启动。
 """
 import io
+import sys
 import time
 import uuid
 import httpx
@@ -76,6 +77,16 @@ check("登录状态 confirmed 且身份正确", st1["status"] == "confirmed" and
 check("登录状态带角色(满柜分流用)", st1["user"].get("role") == "student", str(st1))
 qr = c.get(B + "/api/v1/kiosk/login/qr", params={"ticket": t})
 check("登录二维码 PNG", qr.status_code == 200 and qr.content[:4] == b"\x89PNG")
+site_probe = c.post(B + "/api/v1/kiosk/login/start",
+                    json={"site_url": "https://example.test:9443"}, headers=PS)
+check("登录码接受 Pi 指定站点地址",
+      site_probe.status_code == 200
+      and site_probe.json().get("qr_text", "").startswith(
+          "https://example.test:9443/kiosk-login.html?ticket="),
+      str(site_probe.json())[:120])
+site_bad = c.post(B + "/api/v1/kiosk/login/start",
+                  json={"site_url": "not-a-url"}, headers=PS)
+check("非法站点地址被拒 400", site_bad.status_code == 400, str(site_bad.status_code))
 r = c.post(B + "/api/v1/kiosk/items", json={"name": "酸奶",
                                             "category": "奶制品", "login_ticket": t}, headers=PS).json()
 code_a, item_a = r["code"], r["item_id"]
@@ -442,7 +453,7 @@ check("天数越界被拒 400", c.post(B + "/api/v1/settings/storage-days", json
       headers=H(mgr["token"])).status_code == 400)
 c.post(B + "/api/v1/settings/storage-days", json={"days": 6}, headers=H(mgr["token"]))
 
-# 打印后 5 分钟未扫码确认自动作废
+# 打印后超过本批动态兜底时限仍未扫码确认则自动作废
 r9 = c.post(B + "/api/v1/kiosk/items", json={"name": "超时面包", "category": "其他",
             "login_ticket": t3}, headers=PS).json()
 check("超时用例登记待入库", r9.get("status") == "awaiting_scan", str(r9)[:80])
@@ -451,7 +462,7 @@ _db3.execute("UPDATE items SET created_at=datetime('now','localtime','-10 minute
              (r9["item_id"],))
 _db3.commit(); _db3.close()
 cf9 = c.post(B + f"/api/v1/kiosk/items/{r9['code']}/confirm-store", json={}, headers=PS)
-check("超5分钟确认被拒 400", cf9.status_code == 400, str(cf9.status_code))
+check("长时间未确认被拒 400", cf9.status_code == 400, str(cf9.status_code))
 
 # 扫码超时即时取消（触控屏 30 秒未识别回首页并删除本次登记）
 r10 = c.post(B + "/api/v1/kiosk/items", json={"name": "取消苹果", "category": "水果",
@@ -698,7 +709,7 @@ check("屏幕显示标签号(到期日两位)而非批次号",
       "标签号 ${labelNo(d.keep_until)}" in kiosk_src
       and "编号 ${d.batch_no || \"-\"}" not in kiosk_src)
 check("扫码取出后先弹确认页(不等门锁回执)",
-      "if (r.sent) { hideTakeFail(); showConfirm(code, r.name, r.sentAt); return true; }" in kiosk_src
+      "if (r.sent) { hideTakeFail(); showConfirm(code, r.name, r.sentAt, r.qty); return true; }" in kiosk_src
       and "const done = await waitUnlock(code, msgId, doneMsg, sentAt);" not in kiosk_src)
 check("确认页只在本次开锁执行后才认门磁 cycle_done",
       "unlockDone = (lu.at || 0) >= confirmSentAt;" in kiosk_src
@@ -708,6 +719,16 @@ check("关好门后先读 30 秒再回桌面(点按钮可立即完成)",
       "if (s.cycle_done) { startCfmClosed(); return; }" in kiosk_src
       and "cfmClosed = true; cfmCloseLeft = 30;" in kiosk_src
       and "function tickCfmClosed()" in kiosk_src)
+check("宿管入口二维码每次重新请求(时间戳绕缓存)",
+      'img.src = "/api/manager_qr.png?r=" + Date.now();' in kiosk_src, "")
+check("存入按品类动态计时、取出固定60秒",
+      "function storeScanTimeoutMs(items)" in kiosk_src
+      and "60 + (total - 1) * 15 + (classes - 1) * 60" in kiosk_src
+      and 'autoScan("store", scanMs)' in kiosk_src
+      and 'autoScan("take")' in kiosk_src
+      and "const TAKE_SCAN_TIMEOUT_MS = 60000;" in kiosk_src, "")
+check("确认页显示本批类数件数与总时限",
+      "本批 ${items.length} 类共 ${totalLabels} 件，限时 ${scanText}" in kiosk_src, "")
 
 _db9 = sqlite3.connect(Path(__file__).resolve().parent.parent / "data" / "fridge.db")
 pre_code = "PRE" + uuid.uuid4().hex[:5].upper()
@@ -747,6 +768,323 @@ st_exp = _db11.execute("SELECT status FROM items WHERE code=?", (exp_code,)).fet
 _db11.execute("DELETE FROM items WHERE code IN (?,?,?)", (pre_code, exp_code, scan_code))
 _db11.commit(); _db11.close()
 check("过期清理后状态为 removed", st_exp is not None and st_exp[0] == "removed", str(st_exp))
+
+# 6k. 多类多件批量存入：贴标说明、双额度、共码标签、整批入库只开锁一次、离线批量
+db_path = Path(__file__).resolve().parent.parent / "data" / "fridge.db"
+root = Path(__file__).resolve().parent.parent.parent
+check("存入页两条贴标说明",
+      "有几样物品就需要打印几个标签" in kiosk_src
+      and "「无标签物品」会被清除" in kiosk_src
+      and "请同学们自己的一组物品都套好袋子" in kiosk_src, "")
+check("触控屏按类数/件数限制并走批量登记接口",
+      "items.length > storeMaxClasses" in kiosk_src
+      and "items[i].quantity > storeMaxQty" in kiosk_src
+      and 'post("/api/register_item", { items, login_ticket: loginTicket })' in kiosk_src
+      and 'post("/api/offline_item", { items })' in kiosk_src, "")
+
+_db = sqlite3.connect(db_path)
+for _openid in ("dev_batchA", "dev_batchB"):
+    _db.execute("DELETE FROM items WHERE user_id IN (SELECT id FROM users WHERE openid=?)", (_openid,))
+    _db.execute("DELETE FROM users WHERE openid=?", (_openid,))
+_db.commit(); _db.close()
+batch_stu = login("dev:batchA", name="批次同学", room="3-101", building="主楼")
+batch_uid = batch_stu["user"]["id"]
+q = c.post(B + f"/api/v1/users/{batch_uid}/quota",
+           json={"quota": 5, "quota_per_class": 8}, headers=H(mgr["token"]))
+check("双额度接口返回类数与每类件数",
+      q.status_code == 200 and q.json().get("quota") == 5 and q.json().get("quota_per_class") == 8,
+      str(q.json()))
+for _bad in ({"quota": 0}, {"quota": 51}, {"quota_per_class": 0}, {"quota_per_class": 51}):
+    _r = c.post(B + f"/api/v1/users/{batch_uid}/quota", json=_bad, headers=H(mgr["token"]))
+    check(f"额度范围校验 {_bad}", _r.status_code == 400, str(_r.status_code))
+t4 = c.post(B + "/api/v1/kiosk/login/start", json={}, headers=PS).json()["ticket"]
+c.post(B + "/api/v1/kiosk/login/confirm", json={"ticket": t4}, headers=H(batch_stu["token"]))
+st4 = c.get(B + "/api/v1/kiosk/login/status", params={"ticket": t4}).json()
+check("屏幕登录状态带双额度与剩余类数",
+      st4["status"] == "confirmed" and st4["user"].get("quota_per_class") == 8
+      and st4["user"].get("remaining_classes") == 5, str(st4))
+
+batch_items = [{"name": "牛奶", "category": "奶制品", "quantity": 5},
+               {"name": "酸奶", "category": "奶制品", "quantity": 1}]
+bad_cases = [
+    ("空名称", [{"name": " ", "quantity": 1}]),
+    ("超过5类", [{"name": f"第{i}类", "quantity": 1} for i in range(6)]),
+    ("每类件数超8", [{"name": "牛奶", "quantity": 9}]),
+]
+for _label, _items in bad_cases:
+    _r = c.post(B + "/api/v1/kiosk/items/batch",
+                json={"items": _items, "login_ticket": t4}, headers=PS)
+    check(f"批量登记{_label}被拒 400", _r.status_code == 400, str(_r.status_code))
+_db = sqlite3.connect(db_path)
+n_bad = _db.execute("SELECT COUNT(*) FROM items WHERE user_id=? AND status='awaiting_scan'",
+                    (batch_uid,)).fetchone()[0]
+_db.close()
+check("非法批量登记无残留待入库行", n_bad == 0, str(n_bad))
+
+rb = c.post(B + "/api/v1/kiosk/items/batch",
+            json={"items": batch_items, "login_ticket": t4, "expire_at": exp_keep}, headers=PS)
+d = rb.json()
+check("批量登记两类不同件数并共享 group_id",
+      rb.status_code == 200 and len(d.get("items", [])) == 2
+      and [i["quantity"] for i in d["items"]] == [5, 1]
+      and all(i["group_id"] == d.get("group_id") for i in d["items"])
+      and d.get("will_be") == "active", str(d)[:220])
+first_codes = [i["code"] for i in d["items"]]
+check("批量登记每类生成独立标签码", len(set(first_codes)) == 2, str(first_codes))
+_db = sqlite3.connect(db_path)
+rows_first = _db.execute(
+    "SELECT code, quantity, group_id, status FROM items WHERE group_id=? ORDER BY id",
+    (d["group_id"],)).fetchall()
+_db.close()
+check("批量登记台账行按类记录件数且待确认",
+      rows_first == [(first_codes[0], 5, d["group_id"], "awaiting_scan"),
+                     (first_codes[1], 1, d["group_id"], "awaiting_scan")], str(rows_first))
+
+cc = c.post(P + "/api/cancel_store", json={"code": first_codes[0]})
+check("触控屏取消整批待入库",
+      cc.status_code == 200 and cc.json().get("count") == 2
+      and cc.json().get("status") == "cancelled", str(cc.json())[:120])
+_db = sqlite3.connect(db_path)
+st_cancelled = _db.execute("SELECT status FROM items WHERE group_id=?",
+                           (d["group_id"],)).fetchall()
+_db.close()
+check("取消后整批行作废", all(r[0] == "cancelled" for r in st_cancelled), str(st_cancelled))
+
+rb = c.post(B + "/api/v1/kiosk/items/batch",
+            json={"items": batch_items, "login_ticket": t4, "group_id": d["group_id"],
+                  "expire_at": exp_keep}, headers=PS)
+d2 = rb.json()
+codes = [i["code"] for i in d2["items"]]
+check("同 group_id 重试生成新的待确认批次",
+      rb.status_code == 200 and d2["group_id"] == d["group_id"]
+      and len(set(codes)) == 2 and codes != first_codes, str(d2)[:160])
+_db = sqlite3.connect(db_path)
+qmark = ",".join("?" * len(codes))
+unlock_before = _db.execute(
+    f"SELECT COUNT(*) FROM unlock_commands WHERE code IN ({qmark})", codes).fetchone()[0]
+_db.close()
+cf = c.post(B + f"/api/v1/kiosk/items/{codes[1]}/confirm-store", json={}, headers=PS)
+j = cf.json()
+check("扫同批任意标签整批入库",
+      cf.status_code == 200 and j.get("count") == 2 and j.get("status") == "active"
+      and len(j.get("group", [])) == 2, str(j)[:200])
+cf_again = c.post(B + f"/api/v1/kiosk/items/{codes[0]}/confirm-store", json={}, headers=PS)
+check("同批其他标签返回 already 不再入库",
+      cf_again.status_code == 200 and cf_again.json().get("already")
+      and cf_again.json().get("count") == 0, str(cf_again.json())[:120])
+_db = sqlite3.connect(db_path)
+rows_done = _db.execute(
+    f"SELECT code, quantity, status FROM items WHERE code IN ({qmark}) ORDER BY id", codes).fetchall()
+unlock_after = _db.execute(
+    f"SELECT COUNT(*) FROM unlock_commands WHERE code IN ({qmark})", codes).fetchone()[0]
+_db.close()
+check("整批确认后两类均正式入库且件数不变",
+      [r[0] for r in rows_done] == codes
+      and [r[1] for r in rows_done] == [5, 1]
+      and all(r[2] == "active" for r in rows_done), str(rows_done))
+check("整批只下发一条开锁指令", unlock_before == 0 and unlock_after == 1,
+      f"{unlock_before}->{unlock_after}")
+mine_b = c.get(B + "/api/v1/items/mine", headers=H(batch_stu["token"])).json()["items"]
+check("学生台账显示批量入库的两类及件数",
+      all(any(i["code"] == code and i["quantity"] == q for i in mine_b)
+          for code, q in zip(codes, [5, 1])), str([(i["code"], i["quantity"]) for i in mine_b])[:160])
+
+r_old = c.post(B + "/api/v1/kiosk/items",
+               json={"name": "旧单件兼容", "quantity": 2, "login_ticket": t4}, headers=PS).json()
+c.post(B + f"/api/v1/kiosk/items/{r_old['code']}/confirm-store", json={}, headers=PS)
+_db = sqlite3.connect(db_path)
+row_old = _db.execute("SELECT quantity, group_id, status FROM items WHERE id=?",
+                      (r_old["item_id"],)).fetchone()
+_db.close()
+check("旧单件登记接口兼容 quantity 且无 group",
+      row_old == (2, "", "active"), str(row_old))
+
+# 动态兜底：2 类共 6 件的屏幕限时 195s，后端加 2 分钟余量为 315s
+_db = sqlite3.connect(db_path)
+_db.execute("DELETE FROM items WHERE user_id IN (SELECT id FROM users WHERE openid='dev_timeout')")
+_db.execute("DELETE FROM users WHERE openid='dev_timeout'")
+_db.commit(); _db.close()
+timeout_stu = login("dev:timeout", name="计时同学", room="3-103", building="主楼")
+t6 = c.post(B + "/api/v1/kiosk/login/start", json={}, headers=PS).json()["ticket"]
+c.post(B + "/api/v1/kiosk/login/confirm", json={"ticket": t6}, headers=H(timeout_stu["token"]))
+timer_batch = {"items": [{"name": "计时牛奶", "category": "奶制品", "quantity": 5},
+                         {"name": "计时苹果", "category": "水果", "quantity": 1}],
+               "login_ticket": t6, "expire_at": exp_keep}
+ra = c.post(B + "/api/v1/kiosk/items/batch", json=timer_batch, headers=PS).json()
+rb_time = c.post(B + "/api/v1/kiosk/items/batch", json=timer_batch, headers=PS).json()
+_db = sqlite3.connect(db_path)
+_db.execute("UPDATE items SET created_at=datetime('now','localtime','-180 seconds') WHERE group_id=?",
+            (ra["group_id"],))
+_db.execute("UPDATE items SET created_at=datetime('now','localtime','-330 seconds') WHERE group_id=?",
+            (rb_time["group_id"],))
+_db.commit(); _db.close()
+cfa = c.post(B + f"/api/v1/kiosk/items/{ra['items'][0]['code']}/confirm-store",
+             json={}, headers=PS)
+check("2类6件在屏幕限时内仍可整批确认",
+      cfa.status_code == 200 and cfa.json().get("count") == 2, str(cfa.json())[:120])
+cfb = c.post(B + f"/api/v1/kiosk/items/{rb_time['items'][0]['code']}/confirm-store",
+             json={}, headers=PS)
+check("2类6件超过后端动态兜底被拒 400", cfb.status_code == 400, str(cfb.status_code))
+
+# 按件取出、幂等、管理员改件数
+cap_before = c.get(B + "/api/v1/capacity?fridge_id=fridge-01",
+                   headers=H(mgr["token"])).json()["used_ml"]
+tk1 = c.post(B + "/api/v1/kiosk/takeout-done",
+             json={"code": ra["items"][0]["code"], "taken": True,
+                   "take_qty": 1, "take_token": "take-one-1"}, headers=PS).json()
+check("按件取出一件后仍在库",
+      tk1.get("taken_qty") == 1 and tk1.get("quantity") == 4
+      and tk1.get("status") == "active" and tk1.get("stored_quantity") == 5, str(tk1)[:160])
+tk_dup = c.post(B + "/api/v1/kiosk/takeout-done",
+                json={"code": ra["items"][0]["code"], "taken": True,
+                      "take_qty": 1, "take_token": "take-one-1"}, headers=PS).json()
+check("重复确认同一开锁指令不重复扣件",
+      tk_dup.get("already") is True and tk_dup.get("quantity") == 4, str(tk_dup)[:120])
+cap_after = c.get(B + "/api/v1/capacity?fridge_id=fridge-01",
+                  headers=H(mgr["token"])).json()["used_ml"]
+check("容量按剩余件数释放", 150 <= cap_before - cap_after <= 250,
+      f"{cap_before}->{cap_after}")
+tk_all = c.post(B + "/api/v1/kiosk/takeout-done",
+                json={"code": ra["items"][0]["code"], "taken": True,
+                      "take_qty": 0, "take_token": "take-all-1"}, headers=PS).json()
+check("全部取走后归档", tk_all.get("quantity") == 0 and tk_all.get("status") == "taken_out",
+      str(tk_all)[:120])
+_db = sqlite3.connect(db_path)
+row_taken = _db.execute("SELECT quantity, stored_quantity, status FROM items WHERE id=?",
+                        (ra["items"][0]["item_id"],)).fetchone()
+_db.close()
+check("取完后台账记录保留原始件数", row_taken == (0, 5, "taken_out"), str(row_taken))
+qedit = c.post(B + f"/api/v1/items/{ra['items'][0]['item_id']}/quantity",
+               json={"quantity": 2}, headers=H(mgr["token"]))
+check("归档物品不能改件数", qedit.status_code == 400, str(qedit.status_code))
+restore_q = c.post(B + f"/api/v1/items/{ra['items'][0]['item_id']}/action",
+                   json={"action": "restore"}, headers=H(mgr["token"])).json()
+check("恢复在库按原始存入件数还原", restore_q.get("status") == "active", str(restore_q)[:100])
+_db = sqlite3.connect(db_path)
+row_restore = _db.execute("SELECT quantity, stored_quantity FROM items WHERE id=?",
+                          (ra["items"][0]["item_id"],)).fetchone()
+_db.close()
+check("恢复后剩余件数=原始件数", row_restore == (5, 5), str(row_restore))
+qset = c.post(B + f"/api/v1/items/{ra['items'][0]['item_id']}/quantity",
+              json={"quantity": 2}, headers=H(mgr["token"])).json()
+check("宿管可改剩余件数", qset.get("quantity") == 2 and qset.get("stored_quantity") == 5,
+      str(qset)[:120])
+qbad = c.post(B + f"/api/v1/items/{ra['items'][0]['item_id']}/quantity",
+              json={"quantity": 6}, headers=H(mgr["token"]))
+check("改件数超出原始件数被拒 400", qbad.status_code == 400, str(qbad.status_code))
+qden = c.post(B + f"/api/v1/items/{ra['items'][0]['item_id']}/quantity",
+              json={"quantity": 1}, headers=H(timeout_stu["token"]))
+check("学生不能改件数 403", qden.status_code == 403, str(qden.status_code))
+qzero = c.post(B + f"/api/v1/items/{ra['items'][0]['item_id']}/quantity",
+               json={"quantity": 0}, headers=H(mgr2["token"])).json()
+check("宿管改件数为0自动归档", qzero.get("quantity") == 0 and qzero.get("status") == "taken_out",
+      str(qzero)[:120])
+
+batch2 = login("dev:batchB", name="额度同学", room="3-102", building="主楼")
+uid_b2 = batch2["user"]["id"]
+c.post(B + f"/api/v1/users/{uid_b2}/quota", json={"quota": 1, "quota_per_class": 8},
+       headers=H(mgr["token"]))
+t5 = c.post(B + "/api/v1/kiosk/login/start", json={}, headers=PS).json()["ticket"]
+c.post(B + "/api/v1/kiosk/login/confirm", json={"ticket": t5}, headers=H(batch2["token"]))
+r_over = c.post(B + "/api/v1/kiosk/items/batch",
+                json={"items": [{"name": "类一"}, {"name": "类二"}], "login_ticket": t5},
+                headers=PS)
+check("超过类数额度的批量登记被拒 400",
+      r_over.status_code == 400 and "最多存放 1 类" in r_over.text, str(r_over.text)[:100])
+_db = sqlite3.connect(db_path)
+n_over = _db.execute("SELECT COUNT(*) FROM items WHERE user_id=? AND status='awaiting_scan'",
+                     (uid_b2,)).fetchone()[0]
+_db.close()
+check("超类数登记无残留待入库行", n_over == 0, str(n_over))
+adm = c.post(B + f"/api/v1/admin/users/{uid_b2}/edit",
+             json={"quota_per_class": 2}, headers=H(mgr["token"]))
+check("超管改每类件数额度", adm.status_code == 200, str(adm.status_code))
+r_per = c.post(B + "/api/v1/kiosk/items/batch",
+               json={"items": [{"name": "超限牛奶", "quantity": 3}], "login_ticket": t5},
+               headers=PS)
+check("按人调整的每类件数上限生效",
+      r_per.status_code == 400 and "每类最多存放 2 件" in r_per.text, str(r_per.text)[:100])
+
+sys.path.insert(0, str(root / "pi"))
+from printer import LabelPrinter
+printer_src = (root / "pi" / "printer.py").read_text(encoding="utf-8")
+check("标签件数徽标白底细黑框黑字",
+      'badge_text = f"{seq}/{total}"' in printer_src
+      and 'fill="white", outline="black", width=2' in printer_src
+      and 'fill="black", font=badge_f' in printer_src, "")
+lp = LabelPrinter(printer_name="")
+_render_base = dict(code="ABCD1234", name="牛奶", owner_name="批次同学", room="3-101",
+                    batch_no="13", keep_until=exp_keep)
+img_1_5 = lp._render(**_render_base, seq=1, total=5)
+img_2_5 = lp._render(**_render_base, seq=2, total=5)
+img_1_1 = lp._render(**_render_base, seq=1, total=1)
+check("标签按件数渲染不同徽标(1/5 与 2/5)", img_1_5.tobytes() != img_2_5.tobytes(), "")
+check("总件数为1也渲染 1/1 徽标", img_1_1.tobytes() != img_1_5.tobytes(), "")
+
+pi_src = (root / "pi" / "app.py").read_text(encoding="utf-8")
+pi_cfg = (root / "pi" / "config.yaml").read_text(encoding="utf-8")
+check("Pi 按优先级探测主备站点后生成二维码",
+      "async def site_reachable(url: str) -> bool:" in pi_src
+      and "async def select_site_url() -> str:" in pi_src
+      and 'f"{url}/healthz"' in pi_src
+      and '"site_url": site' in pi_src
+      and "site_urls:" in pi_cfg
+      and "https://csedu.dynv6.net:9443" in pi_cfg
+      and "https://game.95270507.xyz:16666" in pi_cfg, "")
+check("NAS 后端支持 Pi 指定二维码站点",
+      "class KioskLoginStartReq" in _main_src and "req.site_url" in _main_src, "")
+check("后端兜底按同公式加 2 分钟",
+      "def await_scan_seconds(total_qty: int, class_count: int) -> int:" in _main_src
+      and "AWAIT_SCAN_BUFFER_SECONDS = 120" in _main_src
+      and "await_scan_seconds(total_qty, len(group_rows))" in _main_src, "")
+check("取出确认支持按件/全部与幂等",
+      "function chooseTake()" in kiosk_src
+      and "take_qty: qty" in kiosk_src
+      and "take_token: token" in kiosk_src
+      and "def take_from_item(" in _main_src
+      and "last_take_token" in _main_src, "")
+check("三端显示原始存入件数与剩余件数",
+      "stored_quantity" in (root / "server" / "db.py").read_text(encoding="utf-8")
+      and "存入 ${esc(it.stored_quantity || it.quantity || 1)} 件"
+      in (root / "web" / "js" / "views" / "manager.js").read_text(encoding="utf-8")
+      and "存入 {{item.stored_quantity || item.quantity || 1}} 件"
+      in (root / "miniprogram" / "pages" / "manager" / "manager.wxml").read_text(encoding="utf-8")
+      and "editQty" in (root / "miniprogram" / "pages" / "manager" / "manager.js").read_text(encoding="utf-8"), "")
+mq = c.get(P + "/api/manager_qr.png")
+check("宿管入口二维码返回 PNG 且禁缓存",
+      mq.status_code == 200 and mq.content[:4] == b"\x89PNG"
+      and mq.headers.get("cache-control") == "no-store", str(mq.status_code))
+ls = c.post(P + "/api/login_start").json()
+check("Pi 登录码使用探测到的站点地址",
+      ls.get("site_url") in ("https://csedu.dynv6.net:9443", "https://game.95270507.xyz:16666")
+      and str(ls.get("qr_text", "")).startswith(str(ls.get("site_url", "")) + "/kiosk-login.html?ticket="),
+      str(ls)[:180])
+
+off = c.post(P + "/api/offline_item",
+             json={"items": [{"name": "离线牛奶", "category": "奶制品", "quantity": 2},
+                             {"name": "离线苹果", "category": "水果", "quantity": 1}]}).json()
+off_codes = [i["code"] for i in off.get("items", [])]
+check("离线批量登记生成 group 与逐类标签码",
+      off.get("offline") is True and len(off_codes) == 2
+      and [i["quantity"] for i in off["items"]] == [2, 1]
+      and len(set(off_codes)) == 2, str(off)[:180])
+ocf = c.post(P + "/api/confirm_store", json={"code": off_codes[1]})
+check("离线扫同批任意标签整批确认并开锁",
+      ocf.status_code == 200 and ocf.json().get("offline") is True
+      and ocf.json().get("count") == 2
+      and ocf.json().get("group_id") == off["group_id"], str(ocf.json())[:160])
+ocf2 = c.post(P + "/api/confirm_store", json={"code": off_codes[0]})
+check("离线重复扫同批标签返回 already",
+      ocf2.status_code == 200 and ocf2.json().get("already")
+      and ocf2.json().get("count") == 0, str(ocf2.json())[:120])
+off_file = root / "pi" / "data" / "offline_items.jsonl"
+if off_file.exists():
+    _lines = [ln for ln in off_file.read_text(encoding="utf-8").splitlines()
+              if f'"group_id": "{off["group_id"]}"' not in ln]
+    off_file.write_text("\n".join(_lines) + ("\n" if _lines else ""), encoding="utf-8")
+_db = sqlite3.connect(db_path)
+_db.execute("DELETE FROM items WHERE group_id=?", (off["group_id"],))
+_db.commit(); _db.close()
 
 n_fail = sum(1 for _, v in ok if not v)
 print(f"\n===== 回归结果: {len(ok)-n_fail}/{len(ok)} 通过 =====")

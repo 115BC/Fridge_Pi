@@ -49,12 +49,12 @@
     <view wx:for="{{items}}" wx:key="id" class="item list-item">
       <view class="li-main">
         <view class="li-name">{{item.name}} <text class="badge badge-{{item.color}}">{{item.color_label}}</text></view>
-        <view class="muted">{{item.category}} · 数量{{item.quantity}} · 约{{item.vol_l}}L · 编号 {{item.batch_no || '-'}} · 存放至 {{item.expire_at}} · 编码 {{item.code}}</view>
+        <view class="muted">{{item.category}} · 存入 {{item.stored_quantity || item.quantity || 1}} 件 · 剩 {{item.quantity}} 件 · 约{{item.vol_l}}L · 编号 {{item.batch_no || '-'}} · 存放至 {{item.expire_at}} · 编码 {{item.code}}</view>
       </view>
       <view class="col">
         <view class="btn btn-ghost btn-sm act" data-id="{{item.id}}" bindtap="showQr">取物码</view>
         <view class="btn btn-ghost btn-sm act" data-id="{{item.id}}" data-name="{{item.name}}" bindtap="renameItem">改名</view>
-        <view class="btn btn-ghost btn-sm act" data-id="{{item.id}}" data-name="{{item.name}}" bindtap="markTaken">已取出</view>
+        <view class="btn btn-ghost btn-sm act" data-id="{{item.id}}" data-name="{{item.name}}" data-qty="{{item.quantity}}" bindtap="markTaken">已取出</view>
       </view>
     </view>
   </view>

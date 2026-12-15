@@ -36,7 +36,7 @@
           <div class="hd"><div class="card-title" style="margin:0">我的宿舍</div>
             <button class="btn btn-ghost btn-sm" id="btnEditProfile">修改</button></div>
           <div class="li-name">${esc(u.name || '-')} · ${esc(u.room || '-')}</div>
-          <div class="muted">楼宇：${esc(u.building || '待补登记')} · 在库额度：${esc(u.quota || 5)} 件</div>
+          <div class="muted">楼宇：${esc(u.building || '待补登记')} · 最多 ${esc(u.quota || 5)} 类 · 每类最多 ${esc(u.quota_per_class || 8)} 件</div>
           ${state.contact ? `<div class="muted" style="margin-top:8px">超管联系方式：${esc(state.contact)}
             <span class="copy" id="copyContact">复制</span></div>` : ''}
           <div class="muted" style="margin-top:6px">${u.email
@@ -62,14 +62,14 @@
           <button class="btn btn-ghost btn-sm" id="btnRefresh">刷新</button></div>
         ${items.length ? `<table><thead><tr><th>物品</th><th>状态</th><th>存放至</th><th>体积</th><th>操作</th></tr></thead><tbody>
           ${items.map(it => `<tr>
-            <td><b>${esc(it.name)}</b><div class="muted">${esc(it.code)} · ${esc(it.category || '')} · 编号${esc(it.batch_no || '-')}</div></td>
+            <td><b>${esc(it.name)}</b><div class="muted">${esc(it.code)} · ${esc(it.category || '')} · 编号${esc(it.batch_no || '-')} · 存入 ${esc(it.stored_quantity || it.quantity || 1)} 件${(it.quantity || 0) < (it.stored_quantity || it.quantity || 1) ? ` · 剩 ${esc(it.quantity)} 件` : ''}</div></td>
             <td><span class="badge badge-${it.color || 'green'}">${esc(it.color_label || COLORS[it.color] || STATUS[it.status] || it.status)}</span></td>
             <td>${esc(it.expire_at || '-')}</td>
             <td>${esc(it.vol_l || (it.vol_est_ml / 1000).toFixed(1))}L</td>
             <td><div class="row-actions">
               ${it.status === 'active' ? `<button class="btn btn-primary btn-sm" data-act="qr" data-id="${it.id}">取物码</button>` : ''}
               <button class="btn btn-ghost btn-sm" data-act="rename" data-id="${it.id}" data-name="${esc(it.name)}">改名</button>
-              ${it.status === 'active' ? `<button class="btn btn-success btn-sm" data-act="taken" data-id="${it.id}" data-name="${esc(it.name)}">已取出</button>` : ''}
+              ${it.status === 'active' ? `<button class="btn btn-success btn-sm" data-act="taken" data-id="${it.id}" data-name="${esc(it.name)}" data-qty="${esc(it.quantity || 1)}">已取出</button>` : ''}
             </div></td></tr>`).join('')}
         </tbody></table>` : '<div class="empty">暂无物品。存入请在冰箱触控屏登记。</div>'}
       </div>
@@ -123,8 +123,17 @@
           catch (e) { toast('失败：' + e.message); }
         }
         if (act === 'taken') {
-          if (!await modal({ title: '取出登记', content: `确认「${name}」已取出？台账将归档这条记录。` })) return;
-          try { await post(`/api/v1/items/${id}/action`, { action: 'taken' }); toast('已登记取出'); load(); }
+          const remain = Number(btn.dataset.qty || 1);
+          let value = 'one';
+          if (remain > 1) {
+            const v = await modal({ title: '取出件数', content: `剩余 ${remain} 件；输入件数，0=全部取走`,
+                                    input: true, inputValue: '1' });
+            if (v === null) return;
+            const n = Number(v);
+            if (!Number.isInteger(n) || n < 0 || n > remain) return toast(`件数需为 0~${remain}`);
+            value = n === 0 ? 'all' : String(n);
+          } else if (!await modal({ title: '取出登记', content: `确认「${name}」已取出？` })) return;
+          try { await post(`/api/v1/items/${id}/action`, { action: 'taken', value }); toast('已登记取出'); load(); }
           catch (e) { toast('失败：' + e.message); }
         }
       };

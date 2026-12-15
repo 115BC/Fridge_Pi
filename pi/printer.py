@@ -32,10 +32,12 @@ class LabelPrinter:
             print("[printer] 启动时未找到 /dev/usb/lp0 或 CUPS（打印时会重新检测）")
 
     def print_label(self, code: str, name: str, owner_name: str = "", room: str = "",
-                    batch_no: str = "", keep_until: str = "") -> Path:
-        label = self._render(code, name, owner_name, room, batch_no, keep_until)
+                    batch_no: str = "", keep_until: str = "",
+                    seq: int = 0, total: int = 0) -> Path:
+        label = self._render(code, name, owner_name, room, batch_no, keep_until, seq, total)
         LABEL_DIR.mkdir(parents=True, exist_ok=True)
-        out = LABEL_DIR / f"{code}_{int(time.time())}.png"
+        seq = max(int(seq or 0), 1)
+        out = LABEL_DIR / f"{code}_{int(time.time())}_{seq}.png"
         label.save(out)
         # 即插即用：开机后才接上的打印机不必重启服务
         self.dev = TSPL_DEV if Path(TSPL_DEV).exists() else ""
@@ -81,7 +83,7 @@ class LabelPrinter:
         return ImageFont.load_default()
 
     def _render(self, code: str, name: str, owner_name: str = "", room: str = "",
-                batch_no: str = "", keep_until: str = ""):
+                batch_no: str = "", keep_until: str = "", seq: int = 0, total: int = 0):
         import qrcode
         from PIL import Image, ImageDraw
 
@@ -105,6 +107,23 @@ class LabelPrinter:
         x = left_edge + 12
         avail = W - x - 10
 
+        # 右上角件数徽标：白底、细黑框、黑字；始终显示 seq/total（无序号按 1/1）
+        seq = max(int(seq or 0), 1)
+        total = max(int(total or 0), seq)
+        badge_text = f"{seq}/{total}"
+        badge_f = self._font(int(H * 0.105))
+        bb = d.textbbox((0, 0), badge_text, font=badge_f)
+        bw = bb[2] - bb[0]
+        bh = bb[3] - bb[1]
+        pad_x, pad_y = 8, 5
+        box_w, box_h = bw + pad_x * 2, bh + pad_y * 2
+        box_x = max(x, W - 10 - box_w)
+        box_y = 8
+        d.rounded_rectangle([box_x, box_y, box_x + box_w, box_y + box_h],
+                            radius=6, fill="white", outline="black", width=2)
+        d.text((box_x + pad_x - bb[0], box_y + pad_y - bb[1]),
+               badge_text, fill="black", font=badge_f)
+
         owner = (owner_name or "未认领").strip()
         owner_line = f"{owner}-{room.strip()}" if (room or "").strip() else owner
         # 大字印到期日的"号"（宿管按号清理），无到期日时退回批次号
@@ -115,10 +134,13 @@ class LabelPrinter:
                  (owner_line, int(H * 0.105)),
                  (f"存放至 {keep_until[:10]}" if keep_until else "", int(H * 0.085))]
         sized = []
-        for text, size in lines:
+        for idx, (text, size) in enumerate(lines):
             if not text:
                 continue
-            t, f, s = self._fit_font(text, avail, size)
+            line_avail = avail
+            if idx == 0:
+                line_avail = max(40, box_x - 6 - x)
+            t, f, s = self._fit_font(text, line_avail, size)
             sized.append((t, f, s))
         heights = [int(s * 1.30) for _, _, s in sized]
         y = max(6, (H - sum(heights)) // 2)

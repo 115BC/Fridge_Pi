@@ -14,7 +14,7 @@ import httpx
 import uvicorn
 import yaml
 from fastapi import FastAPI, HTTPException, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
@@ -133,8 +133,8 @@ def offline_pending() -> list[dict]:
             if not i.get("synced") and i.get("confirmed", True)]
 
 
-def new_offline_code() -> str:
-    used = {i.get("code") for i in load_offline_items()}
+def new_offline_code(extra: set | None = None) -> str:
+    used = {i.get("code") for i in load_offline_items()} | set(extra or ())
     while True:
         code = uuid.uuid4().hex[:8].upper()
         if code not in used:
@@ -158,6 +158,8 @@ def keep_until(stored: date, days: int = OFFLINE_STORAGE_DAYS) -> str:
 # 刚打印、还没扫码/输码入库的标签：5 分钟内有效
 AWAITING: dict[str, dict] = {}
 AWAIT_TTL = 300
+MAX_BATCH_CLASSES = 5
+MAX_QTY_PER_CLASS = 8
 
 
 def remember_awaiting(code: str, **info):
@@ -185,7 +187,7 @@ async def sync_offline_items(client: httpx.AsyncClient, base: str, headers: dict
     if not pend:
         return
     keys = ("code", "name", "category", "keep_until", "expire_at",
-            "quantity", "fridge_id", "stored_at", "batch_no")
+            "quantity", "stored_quantity", "group_id", "fridge_id", "stored_at", "batch_no")
     # 离线记录没有 expire_at 键：不能带 None 过去，后端字段是 str 会 422
     payload = {"items": [{k: i.get(k) for k in keys if i.get(k) is not None}
                          for i in pend]}
@@ -399,20 +401,50 @@ def status():
     return {"is_locked": lock.is_locked, "mock": lock.mock, "button": button is not None}
 
 
+SITE_PROBE_TIMEOUT = 2.0
+
+
+def configured_site_urls() -> list[str]:
+    web = CFG.get("web") or {}
+    urls = [str(u).strip().rstrip("/") for u in (web.get("site_urls") or []) if str(u).strip()]
+    legacy = str(web.get("site_url") or "").strip().rstrip("/")
+    if legacy and legacy not in urls:
+        urls.append(legacy)
+    return urls
+
+
+async def site_reachable(url: str) -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=SITE_PROBE_TIMEOUT, follow_redirects=True) as client:
+            return (await client.get(f"{url}/healthz")).status_code == 200
+    except Exception as e:
+        print(f"[site] {url} 探测失败: {type(e).__name__}")
+        return False
+
+
+async def select_site_url() -> str:
+    urls = configured_site_urls()
+    if not urls:
+        raise HTTPException(503, "未配置二维码站点地址")
+    for url in urls:
+        if await site_reachable(url):
+            return url
+    print(f"[site] 所有站点均不可达，仍按主地址 {urls[0]} 生成二维码")
+    return urls[0]
+
+
 @app.get("/api/manager_qr.png")
-def manager_qr():
-    """宿管入口二维码：手机扫码直达网站管理页面。"""
-    url = (CFG.get("web") or {}).get("site_url") or ""
-    if not url:
-        raise HTTPException(503, "未配置管理页面地址")
+async def manager_qr():
+    """宿管入口二维码：每次请求重新探测主备站点，手机扫码直达可达的管理页面。"""
+    url = await select_site_url()
     import io
-    from fastapi.responses import Response
     from qrcode import QRCode
     q = QRCode(box_size=8, border=2)
     q.add_data(url)
     buf = io.BytesIO()
     q.make_image(fill_color="#101820", back_color="white").save(buf, "PNG")
-    return Response(buf.getvalue(), media_type="image/png")
+    return Response(buf.getvalue(), media_type="image/png",
+                    headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/unlock")
@@ -669,14 +701,51 @@ class PrintReq(BaseModel):
     room: str = ""
     batch_no: str = ""
     keep_until: str = ""
+    seq: int = 0
+    total: int = 0
+
+
+PRINT_PROGRESS = {"current": 0, "total": 0, "done": True}
+
+
+def _set_print_progress(current: int, total: int, done: bool = False):
+    PRINT_PROGRESS.update(current=current, total=total, done=done, at=time.time())
+
+
+@app.get("/api/print_progress")
+def print_progress():
+    return PRINT_PROGRESS
+
+
+async def print_class_labels(code: str, name: str, quantity: int, owner_name: str = "",
+                             room: str = "", batch_no="", keep_until: str = "",
+                             progress_total: int = 0, progress_start: int = 0) -> str:
+    """按件数逐张打印同一编码标签（seq/total 序号），返回打印状态。"""
+    q = max(1, int(quantity or 1))
+    failed = False
+    for k in range(1, q + 1):
+        _set_print_progress(progress_start + k, progress_total or q)
+        try:
+            out = await run_in_threadpool(
+                printer.print_label, code, name, owner_name=owner_name, room=room,
+                batch_no=str(batch_no or ""), keep_until=keep_until,
+                seq=k, total=q)
+            log_event("print_label", code, f"{out.name} {k}/{q}")
+        except Exception as e:
+            failed = True
+            log_event("print_fail", code, f"{k}/{q} {e}")
+    if failed:
+        return "failed"
+    return "printed" if (printer.dev or printer.cups) else "rendered_only"
 
 
 @app.post("/api/print")
 async def print_label(req: PrintReq):
-    """一物一签：方案B下由后端在登记成功后直连调用；无打印机时生成 PNG。"""
-    out = printer.print_label(req.code, req.name, owner_name=req.owner_name,
-                              room=req.room, batch_no=req.batch_no,
-                              keep_until=req.keep_until)
+    """方案B/登记调用：按 seq/total 打印一张标签；无打印机时生成 PNG。"""
+    out = await run_in_threadpool(printer.print_label, req.code, req.name,
+                                  owner_name=req.owner_name, room=req.room,
+                                  batch_no=req.batch_no, keep_until=req.keep_until,
+                                  seq=req.seq, total=req.total)
     log_event("print_label", req.code, out.name)
     return {"status": "printed" if (printer.dev or printer.cups) else "rendered_only", "file": out.name}
 
@@ -720,44 +789,100 @@ def net_status():
             "pending": len(offline_pending())}
 
 
-class OfflineItemReq(BaseModel):
+class StoreItemReq(BaseModel):
     name: str
+    category: str = "其他"
+    quantity: int = 1
+
+
+def _parse_store_entries(items, name: str, category: str, quantity: int,
+                         max_qty: int = MAX_QTY_PER_CLASS):
+    entries = []
+    if items is not None:
+        if not (1 <= len(items) <= MAX_BATCH_CLASSES):
+            raise HTTPException(400, f"一次可登记 1~{MAX_BATCH_CLASSES} 类物品")
+        for idx, it in enumerate(items, 1):
+            nm = (it.name or "").strip()
+            if not nm:
+                raise HTTPException(400, f"第 {idx} 类物品名称不能为空")
+            q = int(it.quantity or 0)
+            if not (1 <= q <= max_qty):
+                raise HTTPException(400, f"每类可登记 1~{max_qty} 件")
+            entries.append({"name": nm, "quantity": q,
+                            "category": (it.category or "").strip() or "其他"})
+    else:
+        nm = (name or "").strip()
+        if not nm:
+            raise HTTPException(400, "请填写物品名称")
+        q = int(quantity or 0)
+        if not (1 <= q <= max_qty):
+            raise HTTPException(400, f"每类可登记 1~{max_qty} 件")
+        entries.append({"name": nm, "quantity": q,
+                        "category": (category or "").strip() or "其他"})
+    return entries
+
+
+class OfflineItemReq(BaseModel):
+    items: list[StoreItemReq] | None = None
+    name: str = ""
     category: str = "其他"
     quantity: int = 1
 
 
 @app.post("/api/offline_item")
 async def offline_item(req: OfflineItemReq):
-    """断网存入第 1 步：本机生成编码 + 打印标签（不开锁），
-    贴好标签扫二维码/输 8 位编码后 /api/confirm_store 才开锁并记为已确认。"""
-    name = req.name.strip()
-    if not name:
-        raise HTTPException(400, "请填写物品名称")
-    code = new_offline_code()
+    """断网存入第 1 步：本机生成编码 + 按类逐张打印标签（不开锁），
+    贴好标签扫任意一张二维码/输 8 位编码后 /api/confirm_store 整批确认并开锁。"""
+    entries = _parse_store_entries(req.items, req.name, req.category, req.quantity)
+    gid = uuid.uuid4().hex[:12]
     today = date.today()
     keep = keep_until(today)
     bno = batch_no(today)
+    total_labels = sum(e["quantity"] for e in entries)
+    used_codes: set = set()
+    new_records, out_items = [], []
+    progress = 0
     try:
-        out = await run_in_threadpool(printer.print_label, code, name,
-                                      batch_no=str(bno), keep_until=keep)
-        print_status = "printed" if not printer.mock else "rendered_only"
-        log_event("print_label", code, out.name)
-    except Exception as e:
-        print_status = "failed"
-        log_event("print_fail", code, str(e))
-    items = load_offline_items()
-    items.append({"code": code, "name": name, "category": req.category,
-                  "keep_until": keep, "quantity": max(1, req.quantity),
-                  "fridge_id": CFG["backend"]["fridge_id"],
-                  "stored_at": today.isoformat(), "batch_no": bno,
-                  "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                  "synced": False, "confirmed": False})
+        for e in entries:
+            code = new_offline_code(used_codes)
+            used_codes.add(code)
+            q = e["quantity"]
+            print_status = await print_class_labels(
+                code, e["name"], q, batch_no=bno, keep_until=keep,
+                progress_total=total_labels, progress_start=progress)
+            progress += q
+            new_records.append({
+                "code": code, "name": e["name"], "category": e["category"],
+                "keep_until": keep, "quantity": q, "stored_quantity": q,
+                "group_id": gid,
+                "fridge_id": CFG["backend"]["fridge_id"],
+                "stored_at": today.isoformat(), "batch_no": bno,
+                "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "synced": False, "confirmed": False})
+            out_items.append({
+                "code": code, "name": e["name"], "category": e["category"],
+                "quantity": q, "stored_quantity": q, "total": q, "keep_until": keep,
+                "batch_no": bno, "group_id": gid, "print": print_status})
+            remember_awaiting(code, name=e["name"], batch_no=bno, keep_until=keep,
+                              offline=True, group_id=gid)
+            log_event("offline_item", code,
+                      f"{e['name']}/{e['category']} ×{q} 断网登记待扫码")
+    finally:
+        _set_print_progress(total_labels, total_labels, done=True)
+    items = load_offline_items() + new_records
     save_offline_items(items)
-    remember_awaiting(code, name=name, batch_no=bno, keep_until=keep, offline=True)
-    log_event("offline_item", code, f"{name}/{req.category} 断网登记待扫码")
-    return {"status": "awaiting_scan", "offline": True, "code": code,
-            "batch_no": bno, "keep_until": keep, "print": print_status,
+    statuses = [x.get("print") for x in out_items]
+    overall = ("failed" if "failed" in statuses else
+               "printed" if "printed" in statuses else "rendered_only")
+    resp = {"status": "awaiting_scan", "offline": True, "group_id": gid,
+            "items": out_items, "batch_no": bno, "keep_until": keep,
+            "print": overall,
             "queued": len([i for i in items if not i.get("synced")])}
+    if out_items:
+        first = out_items[0]
+        resp.update({"code": first["code"], "name": first["name"],
+                     "quantity": first["quantity"]})
+    return resp
 
 
 @app.post("/api/unlock_code")
@@ -795,14 +920,16 @@ def _backend_url(path: str = "") -> str:
 
 @app.post("/api/login_start")
 async def login_start():
-    """屏幕出登录码：向后端领 ticket，返回图片 URL（浏览器 img 直连后端，无跨域问题）。"""
+    """屏幕出登录码：Pi 探测主备站点后让后端按该站点生成二维码。"""
     base = _backend_url()
+    site = await select_site_url()
     async with httpx.AsyncClient(timeout=6) as client:
-        r = await client.post(f"{base}/api/v1/kiosk/login/start", json={},
+        r = await client.post(f"{base}/api/v1/kiosk/login/start", json={"site_url": site},
                               headers={"X-Pi-Secret": CFG["security"]["secret"]})
     if r.status_code != 200:
         raise HTTPException(502, "登录服务不可用")
     d = r.json()
+    d["site_url"] = site
     d["qr_url"] = f"{base}/api/v1/kiosk/login/qr?ticket={d['ticket']}"
     return d
 
@@ -826,7 +953,8 @@ async def my_items(ticket: str):
 
 
 class RegisterItemReq(BaseModel):
-    name: str
+    items: list[StoreItemReq] | None = None
+    name: str = ""
     category: str = "其他"
     quantity: int = 1
     login_ticket: str = ""
@@ -834,15 +962,23 @@ class RegisterItemReq(BaseModel):
 
 @app.post("/api/register_item")
 async def register_item(req: RegisterItemReq):
-    """触控屏登记第 1 步：后端建待入库台账 + 打印标签（不开锁）。
-    贴好标签扫码/输码后 /api/confirm_store 才真正入库并开锁。"""
+    """触控屏登记第 1 步：后端建批量待入库台账 + 按类逐张打印标签（不开锁）。
+    贴好标签扫任意一张/输码后 /api/confirm_store 整批入库并只开锁一次。"""
     base = CFG["backend"]["base_url"].rstrip("/")
     if not base:
         raise HTTPException(503, "未配置后端，无法登记")
-    payload = req.model_dump() | {"fridge_id": CFG["backend"]["fridge_id"]}
+    entries = _parse_store_entries(req.items, req.name, req.category, req.quantity)
+    gid = uuid.uuid4().hex[:12]
+    payload = {
+        "items": [{"name": e["name"], "category": e["category"],
+                   "quantity": e["quantity"]} for e in entries],
+        "fridge_id": CFG["backend"]["fridge_id"],
+        "login_ticket": req.login_ticket,
+        "group_id": gid,
+    }
     try:
         async with httpx.AsyncClient(timeout=8) as client:
-            r = await client.post(f"{base}/api/v1/kiosk/items", json=payload,
+            r = await client.post(f"{base}/api/v1/kiosk/items/batch", json=payload,
                                   headers={"X-Pi-Secret": CFG["security"]["secret"]})
     except httpx.HTTPError:
         raise HTTPException(503, "网络中断，登记未完成：请重试，或返回主页改走离线存入")
@@ -853,24 +989,45 @@ async def register_item(req: RegisterItemReq):
             detail = f"HTTP {r.status_code}"
         raise HTTPException(r.status_code if r.status_code < 500 else 502, detail)
     d = r.json()
-    d.setdefault("name", req.name)
-    if d.get("print") not in ("queued", "printed") and d.get("code"):
-        # 后端在云端够不到派本机 /api/print -> 派自己把标签打出来
-        try:
-            out = await run_in_threadpool(
-                printer.print_label, d["code"], req.name,
-                owner_name=d.get("owner_name", ""),
-                room=d.get("room", ""),
-                batch_no=str(d.get("batch_no") or ""),
-                keep_until=d.get("keep_until", ""))
-            log_event("print_label", d["code"], out.name)
-            d["print"] = "printed" if (printer.dev or printer.cups) else "rendered_only"
-        except Exception as e:
-            log_event("print_fail", d.get("code", ""), str(e))
-            d["print"] = "failed"
-    if d.get("code"):
-        remember_awaiting(d["code"], name=req.name, batch_no=d.get("batch_no"),
-                          keep_until=d.get("keep_until", ""), offline=False)
+    d["offline"] = False
+    gid = d.get("group_id") or gid
+    d["group_id"] = gid
+    items = d.get("items") or []
+    owner_name = d.get("owner_name", "")
+    room = d.get("room", "")
+    total_labels = sum(int(it.get("quantity") or 1) for it in items)
+    progress = 0
+    try:
+        for it in items:
+            q = int(it.get("quantity") or 1)
+            it["quantity"] = q
+            it["total"] = q
+            print_status = await print_class_labels(
+                it["code"], it.get("name") or "", q,
+                owner_name=owner_name, room=room,
+                batch_no=it.get("batch_no") or d.get("batch_no") or "",
+                keep_until=it.get("keep_until") or d.get("keep_until") or "",
+                progress_total=total_labels, progress_start=progress)
+            progress += q
+            it["print"] = print_status
+            remember_awaiting(it["code"], name=it.get("name", ""),
+                              batch_no=it.get("batch_no") or d.get("batch_no"),
+                              keep_until=it.get("keep_until") or d.get("keep_until", ""),
+                              offline=False, group_id=gid)
+    finally:
+        _set_print_progress(total_labels, total_labels, done=True)
+    statuses = [it.get("print") for it in items]
+    overall = ("failed" if "failed" in statuses else
+               "printed" if "printed" in statuses else "rendered_only")
+    d["items"] = items
+    d["print"] = overall
+    if items:
+        first = items[0]
+        d.setdefault("code", first.get("code"))
+        d["name"] = first.get("name", "")
+        d["quantity"] = first.get("quantity", 1)
+        d["batch_no"] = first.get("batch_no", d.get("batch_no"))
+        d["keep_until"] = first.get("keep_until", d.get("keep_until", ""))
     return d
 
 
@@ -880,33 +1037,60 @@ class ConfirmStoreReq(BaseModel):
 
 @app.post("/api/confirm_store")
 async def confirm_store(req: ConfirmStoreReq):
-    """登记第 2 步：扫标签二维码 / 输 8 位编码 -> 正式入库并开锁。"""
+    """登记第 2 步：扫本批任意一张标签二维码 / 输 8 位编码 -> 整批入库并只开锁一次。"""
     code = req.code.strip().upper()
     if not code:
         raise HTTPException(400, "请扫描或输入标签上的 8 位编码")
-    # 断网登记：不依赖后端，本机直接开锁，联网后补录进待认领区
-    off = next((i for i in load_offline_items()
-                if i.get("code") == code and not i.get("synced")
-                and not i.get("confirmed", True)), None)
+    all_local = load_offline_items()
+    local_rec = next((i for i in all_local if i.get("code") == code), None)
+    if local_rec and local_rec.get("confirmed", True):
+        gid = (local_rec.get("group_id") or "").strip()
+        return {"ok": True, "already": True, "offline": True, "code": code,
+                "name": local_rec.get("name", ""), "status": "pending_claim",
+                "batch_no": local_rec.get("batch_no"),
+                "keep_until": local_rec.get("keep_until", ""),
+                "group_id": gid, "count": 0}
+    # 断网登记：不依赖后端，本机直接开锁一次并整批标记已确认，联网后补录进待认领区
+    off = (local_rec if local_rec and not local_rec.get("synced")
+           and not local_rec.get("confirmed", True) else None)
     if off:
         was_locked = lock.is_locked
         lock.unlock()
         mark_unlocked(code)
         log_event("offline_unlock", code, "first" if was_locked else "again")
+        gid = (off.get("group_id") or "").strip()
         items = load_offline_items()
+        if gid:
+            targets = [i for i in items
+                       if (i.get("group_id") or "").strip() == gid
+                       and not i.get("synced")
+                       and not i.get("confirmed", True)]
+            if not any(i.get("code") == code for i in targets):
+                targets.append(off)
+        else:
+            targets = [off]
+        target_codes = {i.get("code") for i in targets}
+        now_s = time.strftime("%Y-%m-%d %H:%M:%S")
         for i in items:
-            if i.get("code") == code and not i.get("synced"):
+            if i.get("code") in target_codes and not i.get("synced"):
                 i["confirmed"] = True
-                i["confirmed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                i["confirmed_at"] = now_s
         save_offline_items(items)
-        AWAITING.pop(code, None)
-        log_event("offline_confirm", code, f"{off.get('name', '')} 扫码确认入库")
+        for c in target_codes:
+            AWAITING.pop(c, None)
+        log_event("offline_confirm", code,
+                  f"{off.get('name', '')} 扫码确认入库"
+                  + (f"（同批 {len(targets)} 类）" if len(targets) > 1 else ""))
         return {"ok": True, "offline": True, "code": code,
                 "name": off.get("name", ""), "status": "pending_claim",
-                "batch_no": off.get("batch_no"), "keep_until": off.get("keep_until", "")}
+                "batch_no": off.get("batch_no"), "keep_until": off.get("keep_until", ""),
+                "group_id": gid, "count": len(targets),
+                "group": [{"code": i.get("code"), "name": i.get("name", ""),
+                           "quantity": i.get("quantity", 1)} for i in targets]}
     base = CFG["backend"]["base_url"].rstrip("/")
     if not base:
         raise HTTPException(503, "未配置后端，无法确认入库")
+    local_info = awaiting_info(code) or {}
     try:
         async with httpx.AsyncClient(timeout=8) as client:
             r = await client.post(f"{base}/api/v1/kiosk/items/{code}/confirm-store",
@@ -920,8 +1104,20 @@ async def confirm_store(req: ConfirmStoreReq):
             detail = f"HTTP {r.status_code}"
         raise HTTPException(r.status_code if r.status_code < 500 else 502, detail)
     d = r.json()
-    AWAITING.pop(code, None)
-    log_event("confirm_store", code, f"{d.get('name', '')} 扫码入库")
+    clear_codes = {code}
+    for g in d.get("group") or []:
+        if g.get("code"):
+            clear_codes.add(g["code"])
+    gid = d.get("group_id") or local_info.get("group_id") or ""
+    if gid:
+        for k, v in list(AWAITING.items()):
+            if v.get("group_id") == gid:
+                clear_codes.add(k)
+    for k in clear_codes:
+        AWAITING.pop(k, None)
+    log_event("confirm_store", code,
+              f"{d.get('name', '')} 扫码入库"
+              + (f"（同批 {d.get('count')} 类）" if (d.get("count") or 0) > 1 else ""))
     return d
 
 
@@ -931,7 +1127,7 @@ class CancelStoreReq(BaseModel):
 
 @app.post("/api/cancel_store")
 async def cancel_store(req: CancelStoreReq):
-    """触控屏 30 秒未识别到标签 / 手动返回：作废本次在线待入库登记。
+    """触控屏按本批品类/件数动态计时未识别到标签 / 手动返回：作废本批待入库登记。
     离线登记不取消（记录留在本机，仍可扫码确认）；仅 awaiting_scan 可作废。"""
     code = req.code.strip().upper()
     if not code:
@@ -939,6 +1135,7 @@ async def cancel_store(req: CancelStoreReq):
     base = CFG["backend"]["base_url"].rstrip("/")
     if not base:
         raise HTTPException(503, "未配置后端，无法取消登记")
+    local_info = awaiting_info(code) or {}
     try:
         async with httpx.AsyncClient(timeout=8) as client:
             r = await client.post(f"{base}/api/v1/kiosk/items/{code}/cancel-store",
@@ -951,23 +1148,35 @@ async def cancel_store(req: CancelStoreReq):
         except Exception:
             detail = f"HTTP {r.status_code}"
         raise HTTPException(r.status_code if r.status_code < 500 else 502, detail)
-    AWAITING.pop(code, None)
+    d = r.json()
+    clear_codes = {code}
+    gid = d.get("group_id") or local_info.get("group_id") or ""
+    if gid:
+        for k, v in list(AWAITING.items()):
+            if v.get("group_id") == gid:
+                clear_codes.add(k)
+    for k in clear_codes:
+        AWAITING.pop(k, None)
     log_event("cancel_store", code, "扫码超时，作废待入库登记")
-    return r.json()
+    return d
 
 
 class TakeoutConfirmReq(BaseModel):
     code: str
     taken: bool
+    take_qty: int = 1                 # 0=全部取走
+    take_token: str = ""              # 同一开锁指令幂等令牌
 
 
 @app.post("/api/takeout_confirm")
 async def takeout_confirm(req: TakeoutConfirmReq):
-    """取出确认页：已取出(归档) / 继续存放(台账不动)。"""
+    """取出确认页：默认取 1 件 / 全部取走 / 继续存放不扣件。"""
     base = _backend_url()
     async with httpx.AsyncClient(timeout=6) as client:
         r = await client.post(f"{base}/api/v1/kiosk/takeout-done",
-                              json={"code": req.code, "taken": req.taken},
+                              json={"code": req.code, "taken": req.taken,
+                                    "take_qty": req.take_qty,
+                                    "take_token": req.take_token},
                               headers={"X-Pi-Secret": CFG["security"]["secret"]})
     if r.status_code != 200:
         try:
@@ -990,7 +1199,8 @@ async def fridge_state():
     base = CFG["backend"]["base_url"].rstrip("/")
     fallback = {"fridge_id": CFG["backend"]["fridge_id"], "locked": False,
                 "storage_days": OFFLINE_STORAGE_DAYS, "batch_no": batch_no(date.today()),
-                "today": date.today().isoformat(), "offline": True}
+                "today": date.today().isoformat(), "offline": True,
+                "quota": 5, "quota_per_class": 8}
     if not base:
         return fallback
     try:

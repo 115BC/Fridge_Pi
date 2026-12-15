@@ -184,12 +184,13 @@
             <option value="name" ${S.sort === 'name' ? 'selected' : ''}>按名称</option>
           </select>
         </div>
-        ${S.items.length ? `<div class="table-wrap"><table><thead><tr><th>物品/编码</th><th>主人</th><th>状态</th><th>存放至/编号</th><th>体积</th><th>操作</th></tr></thead><tbody>
+        ${S.items.length ? `<div class="table-wrap"><table><thead><tr><th>物品/编码</th><th>主人</th><th>状态</th><th>件数</th><th>存放至/编号</th><th>体积</th><th>操作</th></tr></thead><tbody>
           ${S.items.map(it => `<tr>
             <td class="t1" data-label="物品/编码"><b>${esc(it.name)}</b><div class="muted">${esc(it.code)} · ${esc(it.category || '')}</div></td>
             <td data-label="主人">${esc(it.owner_name || '')} <div class="muted">${esc(it.owner_room || '')}</div></td>
             <td data-label="状态"><span class="badge badge-${it.color || 'green'}">${esc(it.color_label || STATUS[it.status] || it.status)}</span>
                 ${it.escalated ? '<span class="badge badge-red">超期未处理</span>' : ''}</td>
+            <td data-label="件数">存入 ${esc(it.stored_quantity || it.quantity || 1)} 件${(it.quantity || 0) < (it.stored_quantity || it.quantity || 1) ? ` · 剩 ${esc(it.quantity)}` : ''}</td>
             <td data-label="存放至/编号">${esc(it.expire_at || '-')}<div class="muted">编号 ${esc(it.batch_no || '-')} · ${esc(it.stored_at || '')}</div></td>
             <td data-label="体积">${esc(it.volume_ml ? (it.volume_ml/1000).toFixed(1)+'L实测' : (it.vol_est_ml/1000).toFixed(1)+'L估')}</td>
             <td data-label="操作"><div class="row-actions">
@@ -197,11 +198,12 @@
               ${it.status === 'active' ? `<button class="btn btn-primary btn-sm" data-act="unlock" data-code="${esc(it.code)}">开锁</button>` : ''}
               <button class="btn btn-ghost btn-sm" data-act="rename" data-id="${it.id}" data-name="${esc(it.name)}">改名</button>
               <button class="btn btn-ghost btn-sm" data-act="volume" data-id="${it.id}" data-vol="${esc(it.volume_ml || '')}">体积</button>
+              ${(it.status === 'active' || it.status === 'pending_claim') ? `<button class="btn btn-ghost btn-sm" data-act="qty" data-id="${it.id}" data-qty="${esc(it.quantity || 1)}" data-stored="${esc(it.stored_quantity || it.quantity || 1)}">件数</button>` : ''}
               ${isAdmin() ? `<button class="btn btn-ghost btn-sm" data-act="keep" data-id="${it.id}" data-keep="${esc(it.expire_at || '')}">存放至</button>` : ''}
               ${it.status === 'active' ? `<button class="btn btn-ghost btn-sm" data-act="pending" data-id="${it.id}" data-name="${esc(it.name)}">待认领</button>` : ''}
               ${it.status === 'pending_claim' ? `<button class="btn btn-ghost btn-sm" data-act="restore" data-id="${it.id}">恢复</button>` : ''}
               ${it.status === 'active' || it.status === 'pending_claim' ? `<button class="btn btn-ghost btn-sm" data-act="removed" data-id="${it.id}" data-name="${esc(it.name)}">依规清理</button>
-              <button class="btn btn-success btn-sm" data-act="taken" data-id="${it.id}" data-name="${esc(it.name)}">已取出</button>
+              <button class="btn btn-success btn-sm" data-act="taken" data-id="${it.id}" data-name="${esc(it.name)}" data-qty="${esc(it.quantity || 1)}">已取出</button>
               <button class="btn btn-ghost btn-sm" data-act="notify" data-id="${it.id}" data-name="${esc(it.name)}">提醒本人</button>` : ''}
             </div></td></tr>`).join('')}
         </tbody></table></div>` : '<div class="empty">该视图暂无物品</div>'}
@@ -284,9 +286,34 @@
         try { await post(`/api/v1/items/${id}/keep-until`, { keep_until: v.trim() }); toast('已修改'); loadItems(box); }
         catch (e) { toast('失败：' + e.message); }
       }
+      if (a === 'qty') {
+        const v = await modal({ title: '修改剩余件数',
+          content: `原始存入 ${btn.dataset.stored} 件；输入 0~${btn.dataset.stored}，0=归档`,
+          input: true, inputValue: btn.dataset.qty });
+        if (v === null) return;
+        const n = Number(v);
+        if (!Number.isInteger(n) || n < 0 || n > Number(btn.dataset.stored))
+          return toast(`件数需为 0~${btn.dataset.stored}`);
+        try { await post(`/api/v1/items/${id}/quantity`, { quantity: n }); toast('已改件数'); loadItems(box); }
+        catch (e) { toast('失败：' + e.message); }
+        return;
+      }
+      if (a === 'taken') {
+        const remain = Number(btn.dataset.qty || 1);
+        let value = 'one';
+        if (remain > 1) {
+          const v = await modal({ title: '取出件数', content: `剩余 ${remain} 件；输入件数，0=全部取走`,
+                                  input: true, inputValue: '1' });
+          if (v === null) return;
+          const n = Number(v);
+          if (!Number.isInteger(n) || n < 0 || n > remain) return toast(`件数需为 0~${remain}`);
+          value = n === 0 ? 'all' : String(n);
+        } else if (!await modal({ title: '标记已取出',
+                                  content: `确认「${btn.dataset.name}」已由本人取走？` })) return;
+        return action(id, 'taken', { value }, box);
+      }
       const labels = { pending: ['移入待认领区', `「${btn.dataset.name}」移入待认领区？`],
-                       removed: ['依规清理', `确认清理「${btn.dataset.name}」？建议先拍照公示。`],
-                       taken: ['标记已取出', `确认「${btn.dataset.name}」已由本人取走？`] };
+                       removed: ['依规清理', `确认清理「${btn.dataset.name}」？建议先拍照公示。`] };
       if (labels[a] && !await modal({ title: labels[a][0], content: labels[a][1] })) return;
       if (a === 'notify') {
         try {
@@ -302,7 +329,7 @@
         if (!await modal({ title: '恢复在库', content: `将「${btn.dataset.name || ''}」从归档恢复为在库？` })) return;
         return action(id, 'restore', {}, box);
       }
-      if (['pending','removed','taken'].includes(a)) return action(id, a, {}, box);
+      if (['pending','removed'].includes(a)) return action(id, a, {}, box);
     });
   }
 
@@ -411,14 +438,14 @@
         <div class="toolbar"><input id="uQ" placeholder="搜索姓名/寝室" value="${esc(S.q)}"></div>
         <div class="table-wrap"><table><thead><tr><th>姓名/寝室</th><th>楼宇</th><th>角色</th><th>额度</th><th>显示名/学号</th><th>邮箱</th><th>操作</th></tr></thead><tbody>
         ${S.users.map(u => `<tr><td class="t1" data-label="姓名/寝室"><b>${esc(u.name)}</b><div class="muted">${esc(u.room)} · ${esc(u.openid)}</div></td>
-          <td data-label="楼宇">${esc(u.building || '未分楼')}</td><td data-label="角色">${ROLES[u.role] || u.role}</td><td data-label="额度">${esc(u.quota || 5)}</td>
+          <td data-label="楼宇">${esc(u.building || '未分楼')}</td><td data-label="角色">${ROLES[u.role] || u.role}</td><td data-label="额度">${esc(u.quota || 5)} 类 · 每类 ${esc(u.quota_per_class || 8)} 件</td>
           <td data-label="显示名/学号">${esc(u.web_username || '-')}<div class="muted">${esc(u.student_id || '')}</div></td>
           <td data-label="邮箱">${u.email ? esc(u.email) + (u.email_verified ? '' : ' <span class="badge badge-yellow">未验证</span>'
             + (isA ? ` <button class="btn btn-ghost btn-sm" data-act="verifyemail" data-id="${u.id}" data-email="${esc(u.email)}">标记已验证</button>` : '')) : '<span class="badge badge-yellow">未绑定</span>'}</td><td data-label="操作"><div class="row-actions">
             <button class="btn btn-ghost btn-sm" data-act="profile" data-id="${u.id}" data-name="${esc(u.name)}" data-room="${esc(u.room)}">改资料</button>
             <button class="btn btn-ghost btn-sm" data-act="building" data-id="${u.id}" data-building="${esc(u.building)}">改楼</button>
             ${isA ? `<button class="btn btn-ghost btn-sm" data-act="role" data-id="${u.id}" data-role="${u.role}">改角色</button>` : ''}
-            <button class="btn btn-ghost btn-sm" data-act="quota" data-id="${u.id}" data-quota="${esc(u.quota || 5)}">额度</button>
+            <button class="btn btn-ghost btn-sm" data-act="quota" data-id="${u.id}" data-quota="${esc(u.quota || 5)}" data-per="${esc(u.quota_per_class || 8)}">额度</button>
             ${isA ? `<button class="btn btn-primary btn-sm" data-act="web" data-id="${u.id}" data-name="${esc(u.name)}">${u.web_username ? '重置网站密码' : '开通网站账号'}</button>
             <button class="btn btn-ghost btn-sm" data-act="editall" data-id="${u.id}">改全部</button>
             <button class="btn btn-ghost btn-sm" data-act="mailreset" data-id="${u.id}" data-name="${esc(u.name)}">邮件重置密码</button>` : ''}
@@ -436,7 +463,8 @@
         { key: 'room', label: '寝室号', value: u.room, required: true },
         { key: 'building', label: '楼宇', type: 'select', options: buildingOptions(u.building) },
         { key: 'role', label: '角色', type: 'select', options: roleOptions(u.role) },
-        { key: 'quota', label: '额度', type: 'number', value: u.quota || 5 },
+        { key: 'quota', label: '最多存放类数', type: 'number', value: u.quota || 5 },
+        { key: 'quota_per_class', label: '每类最多件数', type: 'number', value: u.quota_per_class || 8 },
         { key: 'email', label: '邮箱（任意，可重复）', value: u.email },
         { key: 'student_id', label: '学号', value: u.student_id, includeEmpty: false },
         { key: 'web_username', label: '网站显示名（学生默认姓名）', value: u.web_username, includeEmpty: false },
@@ -460,7 +488,8 @@
         { key: 'room', label: '寝室/值班室', required: true },
         { key: 'building', label: '楼宇', type: 'select', options: buildingOptions(''), required: true },
         { key: 'role', label: '角色', type: 'select', options: roleOptions('manager') },
-        { key: 'quota', label: '额度', type: 'number', value: 5 },
+        { key: 'quota', label: '最多存放类数', type: 'number', value: 5 },
+        { key: 'quota_per_class', label: '每类最多件数', type: 'number', value: 8 },
         { key: 'email', label: '邮箱（可选，任意）', placeholder: '可重复' },
         { key: 'student_id', label: '学号（可选）' },
         { key: 'phone', label: '电话（可选）' }
@@ -527,9 +556,17 @@
           });
           if (saved === null) return;
         } else if (a === 'quota') {
-          const v = await modal({ title: '在库额度(1~50)', content: '额度', input: true, inputValue: btn.dataset.quota });
-          if (!v) return;
-          await post(`/api/v1/users/${id}/quota`, { quota: Number(v) });
+          const saved = await openFormModal({
+            title: '存放额度',
+            fields: [
+              { key: 'quota', label: '最多存放类数（1~50）', type: 'number', value: btn.dataset.quota || 5, required: true },
+              { key: 'quota_per_class', label: '每类最多件数（1~50）', type: 'number', value: btn.dataset.per || 8, required: true }
+            ],
+            onSubmit: data => post(`/api/v1/users/${id}/quota`, {
+              quota: Number(data.quota), quota_per_class: Number(data.quota_per_class)
+            })
+          });
+          if (saved === null) return;
         } else if (a === 'web') {
           const target = S.users.find(x => x.id == id) || {};
           const uname = await modal({ title: '网站账号', content: '登录名（唯一）', input: true,
